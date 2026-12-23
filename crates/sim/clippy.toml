@@ -1,0 +1,11 @@
+# The simulator must be deterministic: same seed, same trace.
+disallowed-types = [
+    { path = "std::time::Instant", reason = "use virtual time" },
+    { path = "std::time::SystemTime", reason = "use virtual time" },
+    { path = "std::collections::HashMap", reason = "iteration order is random; use BTreeMap" },
+    { path = "std::collections::HashSet", reason = "iteration order is random; use BTreeSet" },
+]
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "use virtual time" },
+    { path = "std::thread::spawn", reason = "the simulator is single-threaded" },
+]

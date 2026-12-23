@@ -1,0 +1,20 @@
+# Retries stay off so that a flaky test fails instead of hiding (ADR 0008).
+[profile.default]
+fail-fast = false
+retries = 0
+
+[profile.ci]
+fail-fast = false
+retries = 0
+
+# Written to target/nextest/ci/junit.xml.
+[profile.ci.junit]
+path = "junit.xml"
+
+# Only for demonstrating how a `flakyFailure` marker is reported. Never for gates.
+# [profile.ci-retry]
+# fail-fast = false
+# retries = 2
+#
+# [profile.ci-retry.junit]
+# path = "junit.xml"

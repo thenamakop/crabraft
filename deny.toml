@@ -1,0 +1,33 @@
+[graph]
+all-features = true
+
+[advisories]
+# Vulnerabilities are always errors; these extend that to the other advisory kinds.
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+ignore = []
+
+[licenses]
+# Add a license only with a reason written beside it.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+# The list is a policy, not a mirror of the current tree.
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Internal crates depend on each other by path only; all of them are private.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
