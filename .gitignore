@@ -1,0 +1,23 @@
+# Build output
+/target/
+**/*.rs.bk
+*.pdb
+
+# Runtime data (local clusters, benchmarks, simulator traces)
+/data/
+/traces/
+/bench-results/raw/
+*.log
+.env
+.env.*
+
+# Visualizer build
+tools/visualizer/node_modules/
+tools/visualizer/dist/
+
+# OS and editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
