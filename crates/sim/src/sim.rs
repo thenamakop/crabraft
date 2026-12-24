@@ -19,10 +19,10 @@ use crate::trace::{self, StartResult, Summary, Trace, Way};
 use crate::view::View;
 
 /// Reaching this number of queue events fails a run. Ten times the most that was seen in one.
-pub const MAX_EVENTS: u64 = 77_970;
+pub const MAX_EVENTS: u64 = 87_420;
 /// So does this number of events in the trace: one queue event can cause any number of steps.
 /// Ten times the most that was seen in one run.
-pub const MAX_TRACE_EVENTS: u64 = 203_810;
+pub const MAX_TRACE_EVENTS: u64 = 236_310;
 
 /// Which maximum of events a run reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
