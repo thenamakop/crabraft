@@ -100,6 +100,22 @@ impl Log {
             .map_or(self.snapshot.index, |entry| entry.index)
     }
 
+    #[must_use]
+    pub fn last_term(&self) -> Term {
+        self.entries
+            .last()
+            .map_or(self.snapshot.term, |entry| entry.term)
+    }
+
+    /// The first index at which the log has an entry of `term`.
+    pub(crate) fn first_of(&self, term: Term) -> LogIndex {
+        if self.snapshot.term == term {
+            return self.snapshot.index;
+        }
+        let first = self.entries.iter().find(|entry| entry.term == term);
+        first.map_or(self.snapshot.index, |entry| entry.index)
+    }
+
     /// The term at `index`, if the log knows it.
     #[must_use]
     pub fn term_at(&self, index: LogIndex) -> Option<Term> {

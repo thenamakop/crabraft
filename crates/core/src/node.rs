@@ -8,13 +8,29 @@ use rand_chacha::rand_core::{Rng, SeedableRng};
 
 use crate::config::{Config, ConfigError};
 use crate::error::{Error, StopReason};
-use crate::types::{Entry, HardState, Log, LogIndex, NodeId, Payload, Restored, Term};
+use crate::message::{Body, Message, Round};
+use crate::types::{
+    Entry, HardState, Log, LogIndex, MAX_COMMAND_BYTES, NodeId, Payload, Restored, Term,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Follower,
     Candidate,
     Leader,
+}
+
+/// What a leader knows about one peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    /// The next entry to send.
+    pub next: LogIndex,
+    /// The highest entry known to be stored there.
+    pub matched: LogIndex,
+    /// The highest round that the peer has answered.
+    pub confirmed: Round,
+    /// Whether it answered since the leader began.
+    pub active: bool,
 }
 
 /// A read-only view for traces and checks.
@@ -32,6 +48,12 @@ pub struct Status {
     pub timeout: u64,
     /// The nodes whose votes a candidate has counted.
     pub votes: Vec<NodeId>,
+    /// A leader's last broadcast, the ticks since it, and whether the next one is due.
+    pub round: Round,
+    pub beat: u64,
+    pub broadcast_due: bool,
+    /// Empty unless this node leads.
+    pub peers: Vec<(NodeId, Progress)>,
 }
 
 /// The work that the caller must do before the next input (Raft design 7.2).
@@ -43,6 +65,8 @@ pub struct Ready {
     pub entries: Vec<Entry>,
     /// Entries to apply, without gaps.
     pub committed: Vec<Entry>,
+    /// To send once the rest of this `Ready` is stored.
+    pub messages: Vec<Message>,
 }
 
 /// What `advance` needs to remember about the `Ready` it finishes.
@@ -56,22 +80,27 @@ struct Outstanding {
 /// One node of a cluster, without any I/O or clock.
 #[derive(Debug)]
 pub struct Node {
-    config: Config,
+    pub(crate) config: Config,
     rng: ChaCha8Rng,
-    hard: HardState,
+    pub(crate) hard: HardState,
     /// The term and vote that the last finished `Ready` covered.
     saved: HardState,
-    log: Log,
-    role: Role,
-    leader: Option<NodeId>,
-    commit: LogIndex,
+    pub(crate) log: Log,
+    pub(crate) role: Role,
+    pub(crate) leader: Option<NodeId>,
+    pub(crate) commit: LogIndex,
     applied: LogIndex,
     persisted: LogIndex,
-    elapsed: u64,
+    pub(crate) elapsed: u64,
     timeout: u64,
-    votes: BTreeSet<NodeId>,
-    /// The leader's peers: the highest entry known to be stored on each.
-    matched: BTreeMap<NodeId, LogIndex>,
+    pub(crate) votes: BTreeSet<NodeId>,
+    /// A leader's peers, its last round, the ticks since it, and whether the next is due.
+    pub(crate) peers: BTreeMap<NodeId, Progress>,
+    pub(crate) round: Round,
+    beat: u64,
+    broadcast_due: bool,
+    /// Messages for the next `Ready`.
+    outbox: Vec<Message>,
     outstanding: Option<Outstanding>,
     stopped: Option<StopReason>,
 }
@@ -121,7 +150,11 @@ impl Node {
             elapsed: 0,
             timeout,
             votes: BTreeSet::new(),
-            matched: BTreeMap::new(),
+            peers: BTreeMap::new(),
+            round: Round(0),
+            beat: 0,
+            broadcast_due: false,
+            outbox: Vec::new(),
             outstanding: None,
             stopped: None,
         })
@@ -133,7 +166,12 @@ impl Node {
     /// `ReadyOutstanding` between `ready` and `advance`, or `Stopped`.
     pub fn tick(&mut self) -> Result<(), Error> {
         self.accepts_input()?;
-        if self.role != Role::Leader {
+        if self.role == Role::Leader {
+            self.beat = self.beat.saturating_add(1);
+            if self.beat >= self.config.heartbeat_ticks {
+                self.broadcast_due = true;
+            }
+        } else {
             self.elapsed = self.elapsed.saturating_add(1);
             if self.elapsed >= self.timeout {
                 self.start_election()?;
@@ -142,12 +180,33 @@ impl Node {
         Ok(())
     }
 
+    /// Appends a command to the leader's log and returns where it is.
+    ///
+    /// # Errors
+    /// `TooLarge`, `NotLeader`, `ReadyOutstanding` or `Stopped`.
+    pub fn propose(&mut self, command: Vec<u8>) -> Result<(Term, LogIndex), Error> {
+        self.accepts_input()?;
+        if u64::try_from(command.len()).map_or(true, |len| len > MAX_COMMAND_BYTES) {
+            return Err(Error::TooLarge);
+        }
+        if self.role != Role::Leader {
+            return Err(Error::NotLeader {
+                leader: self.leader,
+            });
+        }
+        let index = self.append(Payload::Command(command))?;
+        Ok((self.hard.term, index))
+    }
+
     /// The next piece of work, if there is any.
     ///
     /// # Errors
     /// `ReadyOutstanding` if the last one isn't finished, or `Stopped`.
     pub fn ready(&mut self) -> Result<Option<Ready>, Error> {
         self.accepts_input()?;
+        if self.broadcast_due {
+            self.broadcast()?;
+        }
         let hard_state = (self.hard != self.saved).then_some(self.hard);
         let entries = self.log.after(self.persisted).to_vec();
         let committed: Vec<Entry> = self
@@ -157,7 +216,11 @@ impl Node {
             .take_while(|entry| entry.index <= self.commit)
             .cloned()
             .collect();
-        if hard_state.is_none() && entries.is_empty() && committed.is_empty() {
+        if hard_state.is_none()
+            && entries.is_empty()
+            && committed.is_empty()
+            && self.outbox.is_empty()
+        {
             return Ok(None);
         }
         self.outstanding = Some(Outstanding {
@@ -169,6 +232,7 @@ impl Node {
             hard_state,
             entries,
             committed,
+            messages: core::mem::take(&mut self.outbox),
         }))
     }
 
@@ -212,6 +276,10 @@ impl Node {
             elapsed: self.elapsed,
             timeout: self.timeout,
             votes: self.votes.iter().copied().collect(),
+            round: self.round,
+            beat: self.beat,
+            broadcast_due: self.broadcast_due,
+            peers: self.peers.iter().map(|(&id, &peer)| (id, peer)).collect(),
         }
     }
 
@@ -225,7 +293,7 @@ impl Node {
             .map_or(Ok(()), |reason| Err(Error::Stopped(reason)))
     }
 
-    fn accepts_input(&self) -> Result<(), Error> {
+    pub(crate) fn accepts_input(&self) -> Result<(), Error> {
         self.running()?;
         if self.outstanding.is_some() {
             return Err(Error::ReadyOutstanding);
@@ -233,12 +301,12 @@ impl Node {
         Ok(())
     }
 
-    fn stop(&mut self, reason: StopReason) -> Error {
+    pub(crate) fn stop(&mut self, reason: StopReason) -> Error {
         self.stopped = Some(reason);
         Error::Stopped(reason)
     }
 
-    fn majority(&self) -> usize {
+    pub(crate) fn majority(&self) -> usize {
         (self.config.members.len() / 2).saturating_add(1)
     }
 
@@ -253,36 +321,124 @@ impl Node {
         self.role = Role::Candidate;
         self.leader = None;
         self.votes.clear();
-        self.elapsed = 0;
-        self.timeout = draw_timeout(&mut self.rng, self.config.election_ticks);
+        self.restart_timer();
+        // Messages of an earlier term are as good as lost.
+        self.outbox.clear();
+        let body = Body::RequestVote {
+            last_index: self.log.last_index(),
+            last_term: self.log.last_term(),
+        };
+        for peer in self.config.members.clone() {
+            if peer != self.config.id {
+                self.send(peer, body.clone());
+            }
+        }
         Ok(())
     }
 
-    fn become_leader(&mut self) -> Result<(), Error> {
+    fn restart_timer(&mut self) {
+        self.elapsed = 0;
+        self.timeout = draw_timeout(&mut self.rng, self.config.election_ticks);
+    }
+
+    /// Row 5 of the step table: a message of a later term.
+    pub(crate) fn take_term(&mut self, term: Term) {
+        self.hard = HardState { term, vote: None };
+        self.leader = None;
+        self.outbox.clear();
+        if self.role != Role::Follower {
+            self.become_follower();
+        }
+    }
+
+    pub(crate) fn become_follower(&mut self) {
+        self.role = Role::Follower;
+        self.votes.clear();
+        self.peers.clear();
+        self.broadcast_due = false;
+        self.restart_timer();
+    }
+
+    pub(crate) fn send(&mut self, to: NodeId, body: Body) {
+        self.outbox.push(Message {
+            from: self.config.id,
+            to,
+            term: self.hard.term,
+            body,
+        });
+    }
+
+    /// Starts a round: one `AppendEntries` to every peer. Entries go along from ticket 13 on.
+    fn broadcast(&mut self) -> Result<(), Error> {
+        let Some(round) = self.round.0.checked_add(1) else {
+            return Err(self.stop(StopReason::Overflow));
+        };
+        self.round = Round(round);
+        self.beat = 0;
+        self.broadcast_due = false;
+        let snapshot = self.log.snapshot().index;
+        let starts: Vec<(NodeId, LogIndex)> = self
+            .peers
+            .iter()
+            .map(|(&peer, progress)| {
+                let before = LogIndex(progress.next.0.saturating_sub(1));
+                (peer, before.max(snapshot))
+            })
+            .collect();
+        for (peer, prev_index) in starts {
+            // The log has no gaps, so every index from the snapshot to its end has a term.
+            let prev_term = self.log.term_at(prev_index).unwrap_or_default();
+            let body = Body::AppendEntries {
+                prev_index,
+                prev_term,
+                entries: Vec::new(),
+                commit: self.commit,
+                round: self.round,
+            };
+            self.send(peer, body);
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, payload: Payload) -> Result<LogIndex, Error> {
         let Some(index) = self.log.last_index().next() else {
             return Err(self.stop(StopReason::Overflow));
         };
+        self.log.entries.push(Entry {
+            index,
+            term: self.hard.term,
+            payload,
+        });
+        Ok(index)
+    }
+
+    pub(crate) fn become_leader(&mut self) -> Result<(), Error> {
+        let next = self.append(Payload::Noop)?;
         self.role = Role::Leader;
         self.leader = Some(self.config.id);
         self.elapsed = 0;
         self.votes.clear();
+        self.round = Round(0);
+        self.beat = 0;
+        self.broadcast_due = true;
+        let progress = Progress {
+            next,
+            matched: LogIndex(0),
+            confirmed: Round(0),
+            active: false,
+        };
         let peers = self
             .config
             .members
             .iter()
-            .filter(|&&member| member != self.config.id);
-        self.matched = peers.map(|&peer| (peer, LogIndex(0))).collect();
-        self.log.entries.push(Entry {
-            index,
-            term: self.hard.term,
-            payload: Payload::Noop,
-        });
+            .filter(|&&id| id != self.config.id);
+        self.peers = peers.map(|&peer| (peer, progress)).collect();
         Ok(())
     }
 
     /// Counts the nodes that store an entry, and commits it only if it is from this term.
     fn commit_what_a_majority_stores(&mut self) {
-        let mut stored: Vec<LogIndex> = self.matched.values().copied().collect();
+        let mut stored: Vec<LogIndex> = self.peers.values().map(|peer| peer.matched).collect();
         stored.push(self.persisted);
         stored.sort_unstable_by(|a, b| b.cmp(a));
         let Some(&index) = stored.get(self.majority().saturating_sub(1)) else {
@@ -295,13 +451,13 @@ impl Node {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use alloc::vec;
 
     use super::*;
     use crate::types::{ENTRY_OVERHEAD, MAX_COMMAND_BYTES, SnapshotMeta};
 
-    fn config(count: u64) -> Config {
+    pub(crate) fn config(count: u64) -> Config {
         Config {
             id: NodeId(1),
             members: (1..=count).map(NodeId).collect(),
@@ -313,18 +469,18 @@ mod tests {
         }
     }
 
-    fn node(count: u64, restored: Restored) -> Node {
+    pub(crate) fn node(count: u64, restored: Restored) -> Node {
         Node::new(config(count), restored, 1).unwrap()
     }
 
-    fn tick_until_candidate(node: &mut Node) {
+    pub(crate) fn tick_until_candidate(node: &mut Node) {
         while node.role != Role::Candidate {
             node.tick().unwrap();
         }
     }
 
     /// Finishes the next `Ready` and returns it.
-    fn finish(node: &mut Node) -> Ready {
+    pub(crate) fn finish(node: &mut Node) -> Ready {
         let ready = node.ready().unwrap().unwrap();
         node.advance().unwrap();
         ready

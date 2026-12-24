@@ -3,6 +3,11 @@
 fail-fast = false
 retries = 0
 
+# Shows the counts of what the property test reached.
+[[profile.default.overrides]]
+filter = 'binary(random_messages)'
+success-output = "immediate"
+
 [profile.ci]
 fail-fast = false
 retries = 0

@@ -1,0 +1,858 @@
+//! The step table (Raft design 6.1), the field checks (6.2), the stop (6.3), the vote (8.2),
+//! the heartbeats (9) and the election timer (5). The node under test is node 1.
+
+use alloc::collections::BTreeSet;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use super::*;
+use crate::node::tests::{config, finish, node, tick_until_candidate};
+use crate::types::{NodeId, Restored, SnapshotMeta};
+use crate::{Config, Progress};
+
+fn entry(index: u64, term: u64) -> Entry {
+    Entry {
+        index: LogIndex(index),
+        term: Term(term),
+        payload: Payload::Noop,
+    }
+}
+
+fn msg(from: u64, term: u64, body: Body) -> Message {
+    Message {
+        from: NodeId(from),
+        to: NodeId(1),
+        term: Term(term),
+        body,
+    }
+}
+
+fn request_vote(last_index: u64, last_term: u64) -> Body {
+    Body::RequestVote {
+        last_index: LogIndex(last_index),
+        last_term: Term(last_term),
+    }
+}
+
+fn granted() -> Body {
+    Body::VoteReply { granted: true }
+}
+
+fn refused() -> Body {
+    Body::VoteReply { granted: false }
+}
+
+fn append(prev_index: u64, prev_term: u64, entries: Vec<Entry>, commit: u64, round: u64) -> Body {
+    Body::AppendEntries {
+        prev_index: LogIndex(prev_index),
+        prev_term: Term(prev_term),
+        entries,
+        commit: LogIndex(commit),
+        round: Round(round),
+    }
+}
+
+fn heartbeat() -> Body {
+    append(0, 0, vec![], 0, 1)
+}
+
+fn install(index: u64, term_at_index: u64, round: u64) -> Body {
+    Body::InstallSnapshot {
+        index: LogIndex(index),
+        term_at_index: Term(term_at_index),
+        round: Round(round),
+    }
+}
+
+fn accepted(match_index: u64, round: u64) -> Body {
+    Body::AppendReply(AppendOutcome::Accepted {
+        match_index: LogIndex(match_index),
+        round: Round(round),
+    })
+}
+
+fn rejected(conflict_term: u64, conflict_index: u64, round: u64) -> Body {
+    Body::AppendReply(AppendOutcome::Rejected {
+        conflict_term: Term(conflict_term),
+        conflict_index: LogIndex(conflict_index),
+        round: Round(round),
+    })
+}
+
+fn stale() -> Body {
+    Body::AppendReply(AppendOutcome::StaleTerm)
+}
+
+/// A follower of three in `term` with the entries given as (index, term).
+fn follower(term: u64, entries: &[(u64, u64)]) -> Node {
+    let restored = Restored {
+        term: Term(term),
+        entries: entries.iter().map(|&(i, t)| entry(i, t)).collect(),
+        ..Restored::default()
+    };
+    node(3, restored)
+}
+
+/// A candidate of term 1 whose own vote is stored and counted.
+fn candidate(members: u64) -> Node {
+    let mut node = node(members, Restored::default());
+    tick_until_candidate(&mut node);
+    finish(&mut node);
+    node
+}
+
+/// The leader of term 1 of three, with its no-op stored and its first round sent.
+fn leader() -> Node {
+    let mut node = candidate(3);
+    node.step(msg(2, 1, granted())).unwrap();
+    finish(&mut node);
+    node
+}
+
+/// The messages of the next `Ready`, which is finished.
+fn sent(node: &mut Node) -> Vec<Message> {
+    let Some(ready) = node.ready().unwrap() else {
+        return Vec::new();
+    };
+    node.advance().unwrap();
+    ready.messages
+}
+
+/// The one message of the next `Ready`.
+fn reply(node: &mut Node) -> (u64, u64, Body) {
+    let messages = sent(node);
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    let message = messages.into_iter().next().unwrap();
+    (message.to.0, message.term.0, message.body)
+}
+
+/// Term, vote, log and commit index.
+fn kept(node: &Node) -> (Term, Option<NodeId>, crate::Log, LogIndex) {
+    let status = node.status();
+    (status.term, status.vote, node.log().clone(), status.commit)
+}
+
+fn ignored(node: &mut Node, message: Message, reason: Reason) {
+    let before = kept(node);
+    assert_eq!(node.step(message), Ok(Stepped::Ignored(reason)));
+    assert_eq!(kept(node), before);
+    assert_eq!(sent(node), vec![]);
+}
+
+// Row 1.
+
+#[test]
+fn row_1_a_message_to_another_node() {
+    let mut message = msg(2, 5, granted());
+    message.to = NodeId(3);
+    ignored(&mut follower(1, &[]), message, Reason::Misaddressed);
+}
+
+#[test]
+fn row_1_a_message_from_a_non_member() {
+    ignored(
+        &mut follower(1, &[]),
+        msg(9, 5, granted()),
+        Reason::Misaddressed,
+    );
+}
+
+#[test]
+fn row_1_a_message_from_this_node() {
+    ignored(
+        &mut follower(1, &[]),
+        msg(1, 5, granted()),
+        Reason::Misaddressed,
+    );
+}
+
+// Row 5.
+
+#[test]
+fn row_5_a_follower_takes_a_higher_term() {
+    let restored = Restored {
+        term: Term(1),
+        vote: Some(NodeId(2)),
+        ..Restored::default()
+    };
+    let mut node = node(3, restored);
+    assert_eq!(node.step(msg(2, 3, refused())), Ok(Stepped::Done));
+    let status = node.status();
+    assert_eq!(
+        (status.term, status.vote, status.leader),
+        (Term(3), None, None)
+    );
+}
+
+#[test]
+fn row_5_a_candidate_takes_a_higher_term_and_follows() {
+    let mut node = candidate(3);
+    assert_eq!(node.step(msg(2, 5, refused())), Ok(Stepped::Done));
+    let status = node.status();
+    assert_eq!(
+        (status.role, status.term, status.vote),
+        (Role::Follower, Term(5), None)
+    );
+    assert_eq!(status.votes, vec![]);
+}
+
+#[test]
+fn row_5_a_leader_takes_a_higher_term_and_follows() {
+    let mut node = leader();
+    assert_eq!(node.step(msg(2, 5, stale())), Ok(Stepped::Done));
+    let status = node.status();
+    assert_eq!(
+        (status.role, status.term, status.leader),
+        (Role::Follower, Term(5), None)
+    );
+    assert_eq!(status.peers, vec![]);
+}
+
+#[test]
+fn row_5_messages_of_the_old_term_are_discarded() {
+    let mut node = node(3, Restored::default());
+    tick_until_candidate(&mut node);
+    node.step(msg(2, 5, refused())).unwrap();
+    assert_eq!(sent(&mut node), vec![]);
+}
+
+// Rows 6 to 8.
+
+#[test]
+fn row_6_an_append_entries_of_an_earlier_term_is_answered() {
+    let mut node = follower(3, &[]);
+    let before = kept(&node);
+    assert_eq!(node.step(msg(2, 2, heartbeat())), Ok(Stepped::Done));
+    assert_eq!(reply(&mut node), (2, 3, stale()));
+    assert_eq!((kept(&node), node.status().leader), (before, None));
+}
+
+#[test]
+fn row_6_an_install_snapshot_of_an_earlier_term_is_answered() {
+    let mut node = follower(3, &[]);
+    let before = kept(&node);
+    assert_eq!(node.step(msg(2, 2, install(4, 2, 1))), Ok(Stepped::Done));
+    assert_eq!(reply(&mut node), (2, 3, stale()));
+    assert_eq!(kept(&node), before);
+}
+
+#[test]
+fn row_7_a_vote_request_of_an_earlier_term_is_refused() {
+    let mut node = follower(3, &[]);
+    let before = kept(&node);
+    assert_eq!(node.step(msg(2, 2, request_vote(0, 0))), Ok(Stepped::Done));
+    assert_eq!(reply(&mut node), (2, 3, refused()));
+    assert_eq!(kept(&node), before);
+}
+
+#[test]
+fn row_8_a_reply_of_an_earlier_term_is_ignored() {
+    let mut node = follower(3, &[]);
+    ignored(&mut node, msg(2, 2, granted()), Reason::EarlierTerm);
+    ignored(&mut node, msg(2, 2, accepted(0, 1)), Reason::EarlierTerm);
+}
+
+// The same term, cell by cell. `RequestVote` at a follower is in the tests of the vote.
+
+#[test]
+fn a_vote_request_at_a_candidate_is_refused() {
+    let mut node = candidate(3);
+    node.step(msg(2, 1, request_vote(0, 0))).unwrap();
+    assert_eq!(reply(&mut node), (2, 1, refused()));
+}
+
+#[test]
+fn a_vote_request_at_a_leader_is_refused() {
+    let mut node = leader();
+    node.step(msg(3, 1, request_vote(0, 0))).unwrap();
+    assert_eq!(reply(&mut node), (3, 1, refused()));
+}
+
+#[test]
+fn a_candidate_counts_grants_and_a_majority_makes_it_leader() {
+    let mut node = candidate(5);
+    node.step(msg(2, 1, granted())).unwrap();
+    node.step(msg(4, 1, refused())).unwrap();
+    assert_eq!(node.status().votes, vec![NodeId(1), NodeId(2)]);
+    assert_eq!(node.status().role, Role::Candidate);
+    node.step(msg(3, 1, granted())).unwrap();
+    assert_eq!(node.status().role, Role::Leader);
+}
+
+#[test]
+fn a_second_grant_of_the_same_node_counts_nothing() {
+    let mut node = candidate(5);
+    node.step(msg(2, 1, granted())).unwrap();
+    node.step(msg(2, 1, granted())).unwrap();
+    assert_eq!(node.status().votes, vec![NodeId(1), NodeId(2)]);
+    assert_eq!(node.status().role, Role::Candidate);
+}
+
+#[test]
+fn a_vote_reply_at_a_follower_is_ignored() {
+    ignored(
+        &mut follower(1, &[]),
+        msg(2, 1, granted()),
+        Reason::NotWaiting,
+    );
+}
+
+#[test]
+fn a_vote_reply_at_a_leader_is_ignored() {
+    ignored(&mut leader(), msg(3, 1, granted()), Reason::NotWaiting);
+}
+
+#[test]
+fn a_follower_follows_the_sender_of_an_append_entries() {
+    let mut node = follower(1, &[]);
+    node.step(msg(2, 1, heartbeat())).unwrap();
+    assert_eq!(
+        (node.status().role, node.status().leader),
+        (Role::Follower, Some(NodeId(2)))
+    );
+}
+
+#[test]
+fn a_candidate_follows_the_sender_of_an_append_entries() {
+    let mut node = candidate(3);
+    node.step(msg(2, 1, heartbeat())).unwrap();
+    let status = node.status();
+    assert_eq!(
+        (status.role, status.leader),
+        (Role::Follower, Some(NodeId(2)))
+    );
+    assert_eq!(status.vote, Some(NodeId(1)));
+}
+
+#[test]
+fn a_follower_follows_the_sender_of_an_install_snapshot_without_a_reply() {
+    let mut node = follower(1, &[]);
+    assert_eq!(node.step(msg(2, 1, install(4, 1, 1))), Ok(Stepped::Done));
+    assert_eq!(node.status().leader, Some(NodeId(2)));
+    assert_eq!(sent(&mut node), vec![]);
+}
+
+#[test]
+fn a_candidate_follows_the_sender_of_an_install_snapshot() {
+    let mut node = candidate(3);
+    node.step(msg(2, 1, install(4, 1, 1))).unwrap();
+    let status = node.status();
+    assert_eq!(
+        (status.role, status.leader),
+        (Role::Follower, Some(NodeId(2)))
+    );
+}
+
+#[test]
+fn an_append_reply_at_a_follower_or_candidate_is_ignored() {
+    ignored(
+        &mut follower(1, &[]),
+        msg(2, 1, accepted(0, 1)),
+        Reason::NotWaiting,
+    );
+    ignored(
+        &mut candidate(3),
+        msg(2, 1, accepted(0, 1)),
+        Reason::NotWaiting,
+    );
+}
+
+#[test]
+fn a_stale_term_at_a_leader_in_its_term_is_ignored() {
+    ignored(&mut leader(), msg(2, 1, stale()), Reason::EarlierTerm);
+}
+
+/// Until ticket 13 the leader only notes who answered, and in which round.
+#[test]
+fn a_leader_notes_an_answer_and_moves_neither_match_nor_next() {
+    let mut node = leader();
+    let peer = |node: &Node, id| {
+        let peers = node.status().peers;
+        peers.iter().find(|(peer, _)| peer.0 == id).unwrap().1
+    };
+    let before = Progress {
+        next: LogIndex(1),
+        matched: LogIndex(0),
+        confirmed: Round(0),
+        active: false,
+    };
+    assert_eq!(peer(&node, 2), before);
+    node.step(msg(2, 1, accepted(1, 1))).unwrap();
+    node.step(msg(3, 1, rejected(0, 1, 1))).unwrap();
+    let noted = Progress {
+        confirmed: Round(1),
+        active: true,
+        ..before
+    };
+    assert_eq!((peer(&node, 2), peer(&node, 3)), (noted, noted));
+    assert_eq!(node.status().commit, LogIndex(0));
+}
+
+// The stop (P3, cases 1 and 2). No queued message leaves and every later call fails.
+
+fn stops(mut node: Node, message: Message, reason: StopReason) {
+    let stopped = Error::Stopped(reason);
+    assert_eq!(node.step(message), Err(stopped.clone()));
+    assert_eq!(node.ready(), Err(stopped.clone()));
+    assert_eq!(node.tick(), Err(stopped.clone()));
+    assert_eq!(node.propose(vec![]), Err(stopped.clone()));
+    assert_eq!(node.step(msg(2, 9, granted())), Err(stopped.clone()));
+    assert_eq!(node.advance(), Err(stopped));
+}
+
+#[test]
+fn p3_case_1_another_node_leads_the_term_we_lead() {
+    for body in [heartbeat(), install(4, 1, 1)] {
+        let mut node = leader();
+        node.step(msg(3, 1, request_vote(0, 0))).unwrap(); // A reply is queued.
+        let reason = StopReason::LeaderHeardAnother {
+            term: Term(1),
+            other: NodeId(2),
+        };
+        stops(node, msg(2, 1, body), reason);
+    }
+}
+
+#[test]
+fn p3_case_2_a_second_leader_of_a_term() {
+    for body in [heartbeat(), install(4, 1, 1)] {
+        let mut node = follower(1, &[]);
+        node.step(msg(2, 1, heartbeat())).unwrap(); // A reply is queued.
+        let reason = StopReason::TwoLeaders {
+            term: Term(1),
+            leader: NodeId(2),
+            other: NodeId(3),
+        };
+        stops(node, msg(3, 1, body), reason);
+    }
+}
+
+// Malformed messages. A later term doesn't count either.
+
+fn malformed_at_follower(body: Body) {
+    ignored(&mut follower(1, &[]), msg(2, 5, body), Reason::Malformed);
+}
+
+const ABOVE: u64 = (1 << 62) + 1;
+
+#[test]
+fn a_term_above_the_limit() {
+    ignored(
+        &mut follower(1, &[]),
+        msg(2, ABOVE, granted()),
+        Reason::Malformed,
+    );
+}
+
+#[test]
+fn an_index_above_the_limit() {
+    malformed_at_follower(request_vote(ABOVE, 1));
+    malformed_at_follower(append(ABOVE, 1, vec![], 0, 1));
+    malformed_at_follower(append(0, 0, vec![], ABOVE, 1));
+    malformed_at_follower(install(ABOVE, 1, 1));
+    malformed_at_follower(accepted(ABOVE, 1));
+    malformed_at_follower(rejected(0, ABOVE, 1));
+    malformed_at_follower(rejected(ABOVE, 1, 1));
+}
+
+#[test]
+fn a_round_above_the_limit() {
+    malformed_at_follower(append(0, 0, vec![], 0, ABOVE));
+    malformed_at_follower(accepted(0, ABOVE));
+}
+
+#[test]
+fn a_term_of_0() {
+    ignored(
+        &mut follower(1, &[]),
+        msg(2, 0, granted()),
+        Reason::Malformed,
+    );
+}
+
+#[test]
+fn a_last_index_without_a_last_term() {
+    malformed_at_follower(request_vote(1, 0));
+    malformed_at_follower(request_vote(0, 1));
+}
+
+#[test]
+fn a_last_term_that_is_not_below_the_term() {
+    malformed_at_follower(request_vote(1, 5));
+}
+
+#[test]
+fn a_prev_index_without_a_prev_term() {
+    malformed_at_follower(append(1, 0, vec![], 0, 1));
+    malformed_at_follower(append(0, 1, vec![], 0, 1));
+}
+
+#[test]
+fn a_prev_term_above_the_term() {
+    malformed_at_follower(append(1, 6, vec![], 0, 1));
+}
+
+#[test]
+fn a_prev_term_above_the_first_entry() {
+    malformed_at_follower(append(1, 3, vec![entry(2, 2)], 0, 1));
+}
+
+#[test]
+fn entries_with_a_gap() {
+    malformed_at_follower(append(0, 0, vec![entry(2, 1)], 0, 1));
+    malformed_at_follower(append(0, 0, vec![entry(1, 1), entry(3, 1)], 0, 1));
+}
+
+#[test]
+fn an_entry_of_term_0() {
+    malformed_at_follower(append(0, 0, vec![entry(1, 0)], 0, 1));
+}
+
+#[test]
+fn entry_terms_that_go_down() {
+    malformed_at_follower(append(0, 0, vec![entry(1, 3), entry(2, 2)], 0, 1));
+}
+
+#[test]
+fn an_entry_above_the_term() {
+    malformed_at_follower(append(0, 0, vec![entry(1, 6)], 0, 1));
+}
+
+fn command(len: u64) -> Entry {
+    let command = vec![0; usize::try_from(len).unwrap()];
+    Entry {
+        payload: Payload::Command(command),
+        ..entry(1, 1)
+    }
+}
+
+#[test]
+fn a_command_that_is_too_large() {
+    malformed_at_follower(append(0, 0, vec![command(MAX_COMMAND_BYTES + 1)], 0, 1));
+    let largest = append(0, 0, vec![command(MAX_COMMAND_BYTES)], 0, 1);
+    assert_eq!(follower(1, &[]).step(msg(2, 5, largest)), Ok(Stepped::Done));
+}
+
+#[test]
+fn a_snapshot_index_of_0() {
+    malformed_at_follower(install(0, 1, 1));
+}
+
+#[test]
+fn a_snapshot_term_of_0() {
+    malformed_at_follower(install(1, 0, 1));
+}
+
+#[test]
+fn a_snapshot_term_above_the_term() {
+    malformed_at_follower(install(1, 6, 1));
+}
+
+#[test]
+fn a_round_of_0() {
+    malformed_at_follower(append(0, 0, vec![], 0, 0));
+    malformed_at_follower(install(1, 1, 0));
+    malformed_at_follower(accepted(0, 0));
+    malformed_at_follower(rejected(0, 1, 0));
+}
+
+#[test]
+fn a_conflict_index_of_0() {
+    malformed_at_follower(rejected(0, 0, 1));
+}
+
+// Impossible messages: they contradict what the node knows.
+
+#[test]
+fn a_reply_to_a_round_that_was_never_sent() {
+    ignored(&mut leader(), msg(2, 1, accepted(0, 2)), Reason::Impossible);
+    ignored(
+        &mut leader(),
+        msg(2, 1, rejected(0, 1, 2)),
+        Reason::Impossible,
+    );
+}
+
+#[test]
+fn a_match_index_above_the_last_index() {
+    ignored(&mut leader(), msg(2, 1, accepted(2, 1)), Reason::Impossible);
+}
+
+// The vote (Raft design 8.2).
+
+#[test]
+fn a_follower_grants_one_vote_and_repeats_it() {
+    let mut node = follower(1, &[]);
+    node.step(msg(2, 1, request_vote(0, 0))).unwrap();
+    assert_eq!(node.status().vote, Some(NodeId(2)));
+    assert_eq!(reply(&mut node), (2, 1, granted()));
+    node.step(msg(3, 1, request_vote(0, 0))).unwrap();
+    assert_eq!(reply(&mut node), (3, 1, refused()));
+    node.step(msg(2, 1, request_vote(0, 0))).unwrap();
+    assert_eq!(reply(&mut node), (2, 1, granted()));
+}
+
+#[test]
+fn no_vote_while_the_leader_of_the_term_is_known() {
+    let mut node = follower(1, &[]);
+    node.step(msg(2, 1, heartbeat())).unwrap();
+    sent(&mut node);
+    node.step(msg(3, 1, request_vote(0, 0))).unwrap();
+    assert_eq!(reply(&mut node), (3, 1, refused()));
+    assert_eq!(node.status().vote, None);
+}
+
+#[test]
+fn a_vote_only_for_a_log_that_is_at_least_as_up_to_date() {
+    // Our log ends with term 2 at index 2.
+    for (last_index, last_term, vote) in [
+        (9, 1, false),
+        (1, 2, false),
+        (2, 2, true),
+        (3, 2, true),
+        (1, 3, true),
+    ] {
+        let mut node = follower(4, &[(1, 1), (2, 2)]);
+        node.step(msg(2, 4, request_vote(last_index, last_term)))
+            .unwrap();
+        let body = Body::VoteReply { granted: vote };
+        assert_eq!(reply(&mut node), (2, 4, body), "{last_index} {last_term}");
+    }
+}
+
+// `AppendEntries` until ticket 13: the check of `prev_index` (Raft design 9.2, point 1).
+
+#[test]
+fn a_known_prev_index_is_accepted_and_nothing_above_it_is_claimed() {
+    let mut node = follower(2, &[(1, 1), (2, 1)]);
+    let body = append(1, 1, vec![entry(2, 2), entry(3, 2)], 3, 7);
+    node.step(msg(2, 2, body)).unwrap();
+    assert_eq!(reply(&mut node), (2, 2, accepted(1, 7)));
+    assert_eq!(node.log().entries(), [entry(1, 1), entry(2, 1)]);
+    assert_eq!(node.status().commit, LogIndex(0));
+}
+
+fn with_snapshot_at_5() -> Node {
+    let restored = Restored {
+        term: Term(3),
+        snapshot: SnapshotMeta {
+            index: LogIndex(5),
+            term: Term(2),
+        },
+        entries: vec![entry(6, 2), entry(7, 2)],
+        ..Restored::default()
+    };
+    node(3, restored)
+}
+
+#[test]
+fn a_prev_index_below_the_snapshot_is_accepted_at_the_snapshot() {
+    let mut node = with_snapshot_at_5();
+    node.step(msg(2, 3, append(3, 1, vec![], 0, 1))).unwrap();
+    assert_eq!(reply(&mut node), (2, 3, accepted(5, 1)));
+}
+
+#[test]
+fn a_prev_index_above_the_log_is_rejected_with_its_end() {
+    let mut node = follower(2, &[(1, 1)]);
+    node.step(msg(2, 2, append(4, 2, vec![], 0, 1))).unwrap();
+    assert_eq!(reply(&mut node), (2, 2, rejected(0, 2, 1)));
+}
+
+#[test]
+fn another_term_at_prev_index_is_rejected_with_its_first_index() {
+    let mut node = follower(3, &[(1, 1), (2, 2), (3, 2)]);
+    node.step(msg(2, 3, append(3, 3, vec![], 0, 1))).unwrap();
+    assert_eq!(reply(&mut node), (2, 3, rejected(2, 2, 1)));
+}
+
+/// The hint never points at or below the commit index.
+#[test]
+fn a_rejection_does_not_point_into_what_is_committed() {
+    let mut node = with_snapshot_at_5();
+    node.step(msg(2, 3, append(7, 3, vec![], 0, 1))).unwrap();
+    assert_eq!(reply(&mut node), (2, 3, rejected(2, 6, 1)));
+}
+
+// Heartbeats and proposals.
+
+#[test]
+fn a_broadcast_is_a_heartbeat_to_every_peer_every_heartbeat_ticks() {
+    let config = Config {
+        heartbeat_ticks: 3,
+        ..config(3)
+    };
+    let mut node = Node::new(config, Restored::default(), 1).unwrap();
+    tick_until_candidate(&mut node);
+    finish(&mut node);
+    node.step(msg(2, 1, granted())).unwrap();
+    let round = |round| {
+        let to = |peer| Message {
+            from: NodeId(1),
+            to: NodeId(peer),
+            term: Term(1),
+            body: append(0, 0, vec![], 0, round),
+        };
+        vec![to(2), to(3)]
+    };
+    node.propose(vec![1]).unwrap();
+    assert_eq!(sent(&mut node), round(1));
+    for expected in [vec![], vec![], round(2), vec![], vec![], round(3)] {
+        node.tick().unwrap();
+        assert_eq!(sent(&mut node), expected);
+    }
+}
+
+#[test]
+fn a_leader_without_peers_counts_its_rounds_and_has_no_work() {
+    let mut node = node(1, Restored::default());
+    tick_until_candidate(&mut node);
+    while node.ready().unwrap().is_some() {
+        node.advance().unwrap();
+    }
+    let round = node.status().round;
+    node.tick().unwrap();
+    assert_eq!(node.ready(), Ok(None));
+    assert_eq!(node.status().round, Round(round.0 + 1));
+}
+
+#[test]
+fn only_a_leader_takes_a_command() {
+    let mut node = follower(1, &[]);
+    assert_eq!(
+        node.propose(vec![1]),
+        Err(Error::NotLeader { leader: None })
+    );
+    node.step(msg(2, 1, heartbeat())).unwrap();
+    let leader = Some(NodeId(2));
+    assert_eq!(node.propose(vec![1]), Err(Error::NotLeader { leader }));
+    assert_eq!(node.log().entries(), []);
+}
+
+#[test]
+fn a_leader_appends_a_command_and_says_where() {
+    let mut node = leader();
+    assert_eq!(node.propose(vec![7]), Ok((Term(1), LogIndex(2))));
+    let appended = Entry {
+        payload: Payload::Command(vec![7]),
+        ..entry(2, 1)
+    };
+    assert_eq!(node.log().entries()[1..], [appended]);
+}
+
+#[test]
+fn a_command_above_the_limit_is_refused() {
+    let mut node = leader();
+    let bytes = |len: u64| vec![0; usize::try_from(len).unwrap()];
+    assert_eq!(
+        node.propose(bytes(MAX_COMMAND_BYTES + 1)),
+        Err(Error::TooLarge)
+    );
+    assert_eq!(node.log().entries().len(), 1);
+    assert!(node.propose(bytes(MAX_COMMAND_BYTES)).is_ok());
+}
+
+// The election timer, one test for each row of the table in Raft design 5.
+
+fn tick(node: &mut Node, times: u64) {
+    for _ in 0..times {
+        node.tick().unwrap();
+    }
+}
+
+#[test]
+fn timer_a_start_begins_with_no_leader_and_a_new_timeout() {
+    let status = follower(1, &[]).status();
+    assert_eq!((status.elapsed, status.leader), (0, None));
+    assert!((10..20).contains(&status.timeout));
+}
+
+#[test]
+fn timer_a_message_from_the_leader_resets_it() {
+    for body in [heartbeat(), install(4, 1, 1)] {
+        let mut node = follower(1, &[]);
+        tick(&mut node, 5);
+        node.step(msg(2, 1, body)).unwrap();
+        assert_eq!(
+            (node.status().elapsed, node.status().leader),
+            (0, Some(NodeId(2)))
+        );
+    }
+}
+
+#[test]
+fn timer_a_new_vote_resets_it() {
+    let mut node = follower(1, &[]);
+    tick(&mut node, 5);
+    node.step(msg(2, 1, request_vote(0, 0))).unwrap();
+    assert_eq!(node.status().elapsed, 0);
+}
+
+#[test]
+fn timer_an_election_resets_it_and_draws_a_new_timeout() {
+    let mut node = follower(1, &[]);
+    node.step(msg(2, 1, heartbeat())).unwrap();
+    sent(&mut node);
+    let mut timeouts = BTreeSet::new();
+    for _ in 0..20 {
+        let term = node.status().term;
+        while node.status().term == term {
+            node.tick().unwrap();
+        }
+        let status = node.status();
+        assert_eq!((status.elapsed, status.leader), (0, None));
+        timeouts.insert(status.timeout);
+        sent(&mut node);
+    }
+    assert!(timeouts.len() > 1, "{timeouts:?}");
+}
+
+#[test]
+fn timer_becoming_a_follower_resets_it() {
+    for message in [msg(2, 1, heartbeat()), msg(2, 5, refused())] {
+        let mut node = candidate(3);
+        tick(&mut node, 5);
+        node.step(message).unwrap();
+        assert_eq!(
+            (node.status().role, node.status().elapsed),
+            (Role::Follower, 0)
+        );
+    }
+}
+
+#[test]
+fn timer_becoming_the_leader_resets_it() {
+    let mut node = candidate(3);
+    tick(&mut node, 5);
+    node.step(msg(2, 1, granted())).unwrap();
+    assert_eq!(
+        (node.status().role, node.status().elapsed),
+        (Role::Leader, 0)
+    );
+}
+
+#[test]
+fn timer_a_higher_term_does_not_reset_a_follower() {
+    let mut node = follower(1, &[]);
+    tick(&mut node, 5);
+    node.step(msg(2, 9, refused())).unwrap();
+    assert_eq!((node.status().term, node.status().elapsed), (Term(9), 5));
+}
+
+#[test]
+fn timer_a_refused_vote_does_not_reset_it() {
+    let mut node = follower(4, &[(1, 2)]);
+    tick(&mut node, 5);
+    node.step(msg(2, 4, request_vote(1, 1))).unwrap();
+    assert_eq!(node.status().elapsed, 5);
+}
+
+#[test]
+fn timer_a_repeated_vote_does_not_reset_it() {
+    let mut node = follower(1, &[]);
+    node.step(msg(2, 1, request_vote(0, 0))).unwrap();
+    sent(&mut node);
+    tick(&mut node, 5);
+    node.step(msg(2, 1, request_vote(0, 0))).unwrap();
+    assert_eq!(node.status().elapsed, 5);
+}

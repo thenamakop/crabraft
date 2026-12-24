@@ -221,6 +221,6 @@ impl Node {
 fn stop_reason(error: &Error) -> StopReason {
     match error {
         Error::Stopped(reason) => *reason,
-        Error::ReadyOutstanding => unreachable!("an input while a Ready is in work"),
+        other => unreachable!("{other} from a call that can only report a stop"),
     }
 }

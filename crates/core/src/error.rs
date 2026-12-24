@@ -1,9 +1,21 @@
+use crate::types::{NodeId, Term};
+
 /// Why the core stopped for good.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum StopReason {
     /// A term or an index can't grow any further.
     #[error("a term or an index overflowed")]
     Overflow,
+    /// Another node sent as leader of a term that this node leads (Raft design 6.3, case 1).
+    #[error("{other:?} also leads {term:?}, which this node leads")]
+    LeaderHeardAnother { term: Term, other: NodeId },
+    /// A node sent as leader of a term that has another leader (Raft design 6.3, case 2).
+    #[error("{other:?} sends as leader of {term:?}, whose leader is {leader:?}")]
+    TwoLeaders {
+        term: Term,
+        leader: NodeId,
+        other: NodeId,
+    },
 }
 
 /// Why a call to the core failed.
@@ -15,4 +27,9 @@ pub enum Error {
     /// The core has stopped for good. Every later call returns the same.
     #[error("the core has stopped: {0}")]
     Stopped(StopReason),
+    /// Only the leader takes a command.
+    #[error("not the leader")]
+    NotLeader { leader: Option<NodeId> },
+    #[error("the command is larger than MAX_COMMAND_BYTES")]
+    TooLarge,
 }

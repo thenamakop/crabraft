@@ -10,6 +10,7 @@ rust-version = "1.99"
 repository = "https://github.com/thenamakop/crabraft"
 
 [workspace.dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 rand_chacha = { version = "0.10.1", default-features = false }
 thiserror = { version = "2", default-features = false }
 
