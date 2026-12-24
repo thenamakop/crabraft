@@ -838,6 +838,19 @@ fn timer_becoming_a_follower_resets_it() {
 }
 
 #[test]
+fn timer_becoming_a_follower_draws_a_new_timeout() {
+    let mut node = candidate(3);
+    let changed = (0..20).any(|_| {
+        tick_until_candidate(&mut node);
+        sent(&mut node);
+        let status = node.status();
+        node.step(msg(2, status.term.0 + 1, refused())).unwrap();
+        node.status().timeout != status.timeout
+    });
+    assert!(changed);
+}
+
+#[test]
 fn timer_becoming_the_leader_resets_it() {
     let mut node = candidate(3);
     tick(&mut node, 5);
