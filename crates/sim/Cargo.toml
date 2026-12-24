@@ -14,6 +14,7 @@ crabraft-node = { path = "../node" }
 crabraft-storage = { path = "../storage" }
 rand_chacha = { workspace = true }
 thiserror = { workspace = true }
+twox-hash = { workspace = true }
 
 [lints]
 workspace = true

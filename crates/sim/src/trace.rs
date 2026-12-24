@@ -1,0 +1,965 @@
+//! The trace of a run: every event with fixed bytes, written field by field, and the XXH64 of
+//! all of them in order (Sim 10, D2). Each list of numbers for a `u8` is in this file, and a
+//! number is never used again for something else.
+
+use std::hash::Hasher as _;
+
+use crabraft_core::{
+    AppendOutcome, Body, Entry, LogIndex, Message, NodeId, Payload, Reason, Role, StopReason, Term,
+};
+use crabraft_node::{Answer, Fed, Input, RequestId};
+use crabraft_storage::{Body as RecordBody, Record};
+use twox_hash::XxHash64;
+
+use crate::settings::Settings;
+
+/// The version of the trace format.
+pub const VERSION: u16 = 1;
+
+/// What the trace says about a node after a step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Summary {
+    pub role: Role,
+    pub term: Term,
+    pub vote: Option<NodeId>,
+    pub commit: LogIndex,
+    pub applied: LogIndex,
+    pub persisted: LogIndex,
+    pub last: LogIndex,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartResult {
+    Started(Summary),
+    /// With the number of the reason.
+    Refused(u8),
+    StorageError,
+}
+
+/// What the network did with a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    Cut,
+    Lost,
+    OnItsWay,
+    Held,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Begin {
+        seed: u64,
+        settings: Box<Settings>,
+    },
+    Start {
+        node: NodeId,
+        start: u64,
+        result: StartResult,
+    },
+    Feed {
+        node: NodeId,
+        /// `None` for a tick.
+        input: Option<Input>,
+        result: Fed,
+        summary: Summary,
+    },
+    Store {
+        node: NodeId,
+        segment: u64,
+        /// The number of the record in the log, from 1.
+        sequence: u64,
+        record: Record,
+    },
+    Send {
+        number: u64,
+        message: Message,
+        way: Way,
+        arrival: Option<u64>,
+        copy_arrival: Option<u64>,
+    },
+    Arrive {
+        number: u64,
+        copy: bool,
+        queued: bool,
+    },
+    Apply {
+        node: NodeId,
+        index: LogIndex,
+        term: Term,
+        checksum: u64,
+    },
+    Answer {
+        node: NodeId,
+        client: u64,
+        request: RequestId,
+        answer: Answer,
+    },
+    Advance {
+        node: NodeId,
+        summary: Summary,
+    },
+    /// The node ended by itself.
+    Ended {
+        node: NodeId,
+        start: u64,
+        exit_code: u8,
+    },
+    End {
+        passed: bool,
+        /// The number of events before this one.
+        events: u64,
+    },
+}
+
+/// An event with its number and its virtual time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Traced {
+    pub number: u64,
+    pub time: u64,
+    pub event: Event,
+}
+
+fn put_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// A yes or no, or a number from one of the lists below.
+fn put_u8(out: &mut Vec<u8>, value: impl Into<u8>) {
+    out.push(value.into());
+}
+
+fn put_len(out: &mut Vec<u8>, len: usize) {
+    let len = u32::try_from(len).expect("a list of a trace is short");
+    out.extend_from_slice(&len.to_le_bytes());
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    put_len(out, bytes.len());
+    out.extend_from_slice(bytes);
+}
+
+fn put_option(out: &mut Vec<u8>, value: Option<u64>) {
+    put_u8(out, value.is_some());
+    if let Some(value) = value {
+        put_u64(out, value);
+    }
+}
+
+fn put_summary(out: &mut Vec<u8>, summary: &Summary) {
+    let role: u8 = match summary.role {
+        Role::Follower => 0,
+        Role::Candidate => 1,
+        Role::Leader => 2,
+    };
+    put_u8(out, role);
+    put_u64(out, summary.term.0);
+    put_option(out, summary.vote.map(|node| node.0));
+    for index in [
+        summary.commit,
+        summary.applied,
+        summary.persisted,
+        summary.last,
+    ] {
+        put_u64(out, index.0);
+    }
+}
+
+/// An entry is its term and its payload as bytes. Its index follows from its place.
+fn put_entries(out: &mut Vec<u8>, entries: &[Entry]) {
+    put_len(out, entries.len());
+    for entry in entries {
+        put_u64(out, entry.term.0);
+        match &entry.payload {
+            Payload::Noop => put_bytes(out, &[0]),
+            Payload::Command(command) => put_bytes(out, &[&[1][..], command].concat()),
+        }
+    }
+}
+
+fn put_message(out: &mut Vec<u8>, message: &Message) {
+    let kind: u8 = match message.body {
+        Body::RequestVote { .. } => 1,
+        Body::VoteReply { .. } => 2,
+        Body::AppendEntries { .. } => 3,
+        Body::InstallSnapshot { .. } => 4,
+        Body::AppendReply(_) => 5,
+    };
+    put_u8(out, kind);
+    put_u64(out, message.from.0);
+    put_u64(out, message.to.0);
+    put_u64(out, message.term.0);
+    match &message.body {
+        Body::RequestVote {
+            last_index,
+            last_term,
+        } => {
+            put_u64(out, last_index.0);
+            put_u64(out, last_term.0);
+        }
+        Body::VoteReply { granted } => put_u8(out, *granted),
+        Body::AppendEntries {
+            prev_index,
+            prev_term,
+            entries,
+            commit,
+            round,
+        } => {
+            put_u64(out, prev_index.0);
+            put_u64(out, prev_term.0);
+            put_entries(out, entries);
+            put_u64(out, commit.0);
+            put_u64(out, round.0);
+        }
+        Body::InstallSnapshot {
+            index,
+            term_at_index,
+            round,
+        } => {
+            put_u64(out, index.0);
+            put_u64(out, term_at_index.0);
+            put_u64(out, round.0);
+        }
+        Body::AppendReply(AppendOutcome::Accepted { match_index, round }) => {
+            put_u8(out, 1);
+            put_u64(out, match_index.0);
+            put_u64(out, round.0);
+        }
+        Body::AppendReply(AppendOutcome::Rejected {
+            conflict_term,
+            conflict_index,
+            round,
+        }) => {
+            put_u8(out, 2);
+            put_u64(out, conflict_term.0);
+            put_u64(out, conflict_index.0);
+            put_u64(out, round.0);
+        }
+        Body::AppendReply(AppendOutcome::StaleTerm) => put_u8(out, 3),
+    }
+}
+
+/// 0 is kept for "the core wasn't called".
+fn result_of(fed: Fed) -> u8 {
+    match fed {
+        Fed::Done => 1,
+        Fed::Ignored(Reason::Misaddressed) => 2,
+        Fed::Ignored(Reason::Malformed) => 3,
+        Fed::Ignored(Reason::Impossible) => 4,
+        Fed::Ignored(Reason::EarlierTerm) => 5,
+        Fed::Ignored(Reason::NotWaiting) => 6,
+        Fed::NotLeader { .. } => 7,
+        Fed::TooLarge => 8,
+        Fed::Stopped(StopReason::Overflow) => 9,
+        Fed::Stopped(StopReason::LeaderHeardAnother { .. }) => 10,
+        Fed::Stopped(StopReason::TwoLeaders { .. }) => 11,
+    }
+}
+
+/// An input is its kind and its content. 3 and 5 are for snapshots and transfers.
+fn put_input(out: &mut Vec<u8>, input: Option<&Input>) {
+    match input {
+        Some(Input::Message(message)) => {
+            put_u8(out, 1);
+            put_message(out, message);
+        }
+        Some(Input::Propose { request, command }) => {
+            put_u8(out, 2);
+            // Before sessions there is no client.
+            put_u64(out, 0);
+            put_u64(out, request.0);
+            put_bytes(out, command);
+        }
+        None => put_u8(out, 4),
+    }
+}
+
+/// All settings in the order of Sim 6.4, and then the entries of the schedule.
+fn put_settings(out: &mut Vec<u8>, settings: &Settings) {
+    put_u64(out, settings.nodes);
+    put_len(out, settings.switch.len());
+    for &on in &settings.switch {
+        put_u64(out, on.into());
+    }
+    for value in [
+        settings.heartbeat_ticks,
+        settings.election_ticks,
+        settings.max_batch_entries,
+        settings.segment_bytes,
+        settings.record_bytes,
+        settings.snapshot_after,
+        settings.transfer_ticks,
+        settings.faulty_ticks,
+        settings.clients,
+        settings.keys,
+        settings.operations_per_key,
+        settings.max_sessions,
+        settings.client_wait_ticks,
+        settings.client_deadline_ticks,
+        settings.calm_delay,
+        settings.sync_time,
+    ] {
+        put_u64(out, value);
+    }
+    put_len(out, settings.first_ticks.len());
+    for &first in &settings.first_ticks {
+        put_u64(out, first);
+    }
+    // There is no schedule yet.
+    put_len(out, 0);
+}
+
+fn put_start_result(out: &mut Vec<u8>, result: &StartResult) {
+    match result {
+        StartResult::Started(summary) => {
+            put_u8(out, 0);
+            put_summary(out, summary);
+        }
+        StartResult::Refused(reason) => {
+            put_u8(out, 1);
+            put_u8(out, *reason);
+        }
+        StartResult::StorageError => put_u8(out, 2),
+    }
+}
+
+fn put_record(out: &mut Vec<u8>, sequence: u64, record: &Record) {
+    let (kind, entries, snapshot): (u8, &[Entry], _) = match &record.body {
+        RecordBody::Entries(entries) => (1, entries, None),
+        RecordBody::Snapshot { meta, .. } => (2, &[], Some(*meta)),
+    };
+    put_u8(out, kind);
+    put_u64(out, sequence);
+    put_u64(out, record.hard_state.term.0);
+    put_option(out, record.hard_state.vote.map(|node| node.0));
+    put_u64(out, entries.first().map_or(0, |entry| entry.index.0));
+    put_entries(out, entries);
+    put_u8(out, snapshot.is_some());
+    if let Some(meta) = snapshot {
+        put_u64(out, meta.index.0);
+        put_u64(out, meta.term.0);
+    }
+}
+
+fn put_answer(out: &mut Vec<u8>, answer: Answer) {
+    match answer {
+        Answer::Applied => put_u8(out, 1),
+        Answer::Unknown => put_u8(out, 2),
+        Answer::NotLeader { leader } => {
+            put_u8(out, 3);
+            put_option(out, leader.map(|node| node.0));
+        }
+        Answer::TooLarge => put_u8(out, 4),
+    }
+}
+
+fn put_fate(out: &mut Vec<u8>, way: Way, arrival: Option<u64>, copy_arrival: Option<u64>) {
+    let way: u8 = match way {
+        Way::Cut => 1,
+        Way::Lost => 2,
+        Way::OnItsWay => 3,
+        Way::Held => 4,
+    };
+    put_u8(out, way);
+    put_option(out, arrival);
+    put_option(out, copy_arrival);
+}
+
+fn kind_of(event: &Event) -> u8 {
+    match event {
+        Event::Begin { .. } => 1,
+        Event::Start { .. } => 5,
+        Event::Feed { .. } => 6,
+        Event::Store { .. } => 7,
+        Event::Send { .. } => 8,
+        Event::Arrive { .. } => 9,
+        Event::Apply { .. } => 10,
+        Event::Answer { .. } => 11,
+        Event::Advance { .. } => 12,
+        Event::Ended { .. } => 15,
+        Event::End { .. } => 17,
+    }
+}
+
+/// Appends the bytes of one event.
+pub fn encode(traced: &Traced, out: &mut Vec<u8>) {
+    put_u8(out, kind_of(&traced.event));
+    put_u64(out, traced.number);
+    put_u64(out, traced.time);
+    match &traced.event {
+        Event::Begin { seed, settings } => {
+            out.extend_from_slice(&VERSION.to_le_bytes());
+            put_u64(out, *seed);
+            put_settings(out, settings);
+        }
+        Event::Start {
+            node,
+            start,
+            result,
+        } => {
+            put_u64(out, node.0);
+            put_u64(out, *start);
+            put_start_result(out, result);
+        }
+        Event::Feed {
+            node,
+            input,
+            result,
+            summary,
+        } => {
+            put_u64(out, node.0);
+            put_input(out, input.as_ref());
+            put_u8(out, result_of(*result));
+            put_summary(out, summary);
+        }
+        Event::Store {
+            node,
+            segment,
+            sequence,
+            record,
+        } => {
+            put_u64(out, node.0);
+            put_u64(out, *segment);
+            put_record(out, *sequence, record);
+        }
+        Event::Send {
+            number,
+            message,
+            way,
+            arrival,
+            copy_arrival,
+        } => {
+            put_u64(out, *number);
+            put_u64(out, message.from.0);
+            put_u64(out, message.to.0);
+            put_message(out, message);
+            put_fate(out, *way, *arrival, *copy_arrival);
+        }
+        Event::Arrive {
+            number,
+            copy,
+            queued,
+        } => {
+            put_u64(out, *number);
+            put_u8(out, *copy);
+            // 0 is queued, 1 is "the node is down".
+            put_u8(out, !*queued);
+        }
+        Event::Apply {
+            node,
+            index,
+            term,
+            checksum,
+        } => {
+            for value in [node.0, index.0, term.0, *checksum] {
+                put_u64(out, value);
+            }
+        }
+        Event::Answer {
+            node,
+            client,
+            request,
+            answer,
+        } => {
+            put_u64(out, node.0);
+            put_u64(out, *client);
+            put_u64(out, request.0);
+            put_answer(out, *answer);
+        }
+        Event::Advance { node, summary } => {
+            put_u64(out, node.0);
+            put_summary(out, summary);
+        }
+        Event::Ended {
+            node,
+            start,
+            exit_code,
+        } => {
+            put_u64(out, node.0);
+            put_u64(out, *start);
+            put_u8(out, *exit_code);
+        }
+        Event::End { passed, events } => {
+            // 0 is passed, 1 is failed.
+            put_u8(out, !*passed);
+            put_u64(out, *events);
+        }
+    }
+}
+
+/// The events of one run, and the hash of their bytes so far.
+pub struct Trace {
+    events: Vec<Traced>,
+    hasher: XxHash64,
+}
+
+impl Default for Trace {
+    fn default() -> Self {
+        Self {
+            events: Vec::new(),
+            hasher: XxHash64::with_seed(0),
+        }
+    }
+}
+
+impl Trace {
+    /// Gives the event the next number.
+    pub fn push(&mut self, time: u64, event: Event) {
+        let traced = Traced {
+            number: self.events.len() as u64,
+            time,
+            event,
+        };
+        let mut bytes = Vec::new();
+        encode(&traced, &mut bytes);
+        self.hasher.write(&bytes);
+        self.events.push(traced);
+    }
+
+    #[must_use]
+    pub fn events(&self) -> &[Traced] {
+        &self.events
+    }
+
+    #[must_use]
+    pub fn hash(&self) -> u64 {
+        self.hasher.finish()
+    }
+}
+
+/// The position of the first event that the two lists don't share.
+#[must_use]
+pub fn first_difference(a: &[Traced], b: &[Traced]) -> Option<usize> {
+    let shared = a.iter().zip(b).position(|(a, b)| a != b);
+    shared.or_else(|| (a.len() != b.len()).then(|| a.len().min(b.len())))
+}
+
+#[cfg(test)]
+mod tests {
+    //! The expected bytes are written by hand from the table in Sim 10.2.
+    use super::*;
+    use crabraft_core::{HardState, Round};
+
+    fn n(value: u64) -> [u8; 8] {
+        value.to_le_bytes()
+    }
+
+    fn len(value: u32) -> [u8; 4] {
+        value.to_le_bytes()
+    }
+
+    /// Kind, event number 3, virtual time 500, and the fields.
+    fn expect(event: Event, kind: u8, fields: &[&[u8]]) {
+        let traced = Traced {
+            number: 3,
+            time: 500,
+            event,
+        };
+        let mut bytes = Vec::new();
+        encode(&traced, &mut bytes);
+        let mut expected = [&[kind][..], &n(3), &n(500)].concat();
+        expected.extend(fields.concat());
+        assert_eq!(bytes, expected, "{:?}", traced.event);
+    }
+
+    fn summary() -> Summary {
+        Summary {
+            role: Role::Candidate,
+            term: Term(2),
+            vote: Some(NodeId(1)),
+            commit: LogIndex(4),
+            applied: LogIndex(5),
+            persisted: LogIndex(6),
+            last: LogIndex(7),
+        }
+    }
+
+    /// Role 1, term 2, a vote for 1, then the four indexes.
+    fn summary_bytes() -> Vec<u8> {
+        [&[1][..], &n(2), &[1], &n(1), &n(4), &n(5), &n(6), &n(7)].concat()
+    }
+
+    fn request_vote() -> Message {
+        Message {
+            from: NodeId(2),
+            to: NodeId(1),
+            term: Term(5),
+            body: Body::RequestVote {
+                last_index: LogIndex(8),
+                last_term: Term(4),
+            },
+        }
+    }
+
+    /// Kind 1, from 2 to 1, term 5, then the last index and the last term.
+    fn request_vote_bytes() -> Vec<u8> {
+        [&[1][..], &n(2), &n(1), &n(5), &n(8), &n(4)].concat()
+    }
+
+    #[test]
+    fn the_bytes_of_the_begin_of_a_run() {
+        let mut settings = Settings::script(3);
+        settings.first_ticks = vec![10, 20, 30];
+        settings.switch = vec![true, false, true];
+        let event = Event::Begin {
+            seed: 9,
+            settings: Box::new(settings),
+        };
+        let row = [
+            n(1),
+            n(8),
+            n(64),
+            n(4096),
+            n(4_193_280),
+            n(50),
+            n(1),
+            n(200),
+            n(1),
+            n(1),
+            n(10),
+            n(1024),
+            n(8),
+            n(40),
+            n(500),
+            n(250),
+        ]
+        .concat();
+        expect(
+            event,
+            1,
+            &[
+                &1u16.to_le_bytes(),
+                &n(9),
+                &n(3),
+                &len(3),
+                &n(1),
+                &n(0),
+                &n(1),
+                &row,
+                &len(3),
+                &n(10),
+                &n(20),
+                &n(30),
+                &len(0),
+            ],
+        );
+    }
+
+    #[test]
+    fn the_bytes_of_a_start() {
+        let started = Event::Start {
+            node: NodeId(2),
+            start: 1,
+            result: StartResult::Started(summary()),
+        };
+        expect(started, 5, &[&n(2), &n(1), &[0], &summary_bytes()]);
+        let refused = Event::Start {
+            node: NodeId(2),
+            start: 1,
+            result: StartResult::Refused(4),
+        };
+        expect(refused, 5, &[&n(2), &n(1), &[1, 4]]);
+    }
+
+    #[test]
+    fn the_bytes_of_a_feed() {
+        let message = Event::Feed {
+            node: NodeId(1),
+            input: Some(Input::Message(request_vote())),
+            result: Fed::Done,
+            summary: summary(),
+        };
+        expect(
+            message,
+            6,
+            &[&n(1), &[1], &request_vote_bytes(), &[1], &summary_bytes()],
+        );
+        let proposal = Event::Feed {
+            node: NodeId(1),
+            input: Some(Input::Propose {
+                request: RequestId(7),
+                command: vec![0xAA, 0xBB],
+            }),
+            result: Fed::NotLeader { leader: None },
+            summary: summary(),
+        };
+        expect(
+            proposal,
+            6,
+            &[
+                &n(1),
+                &[2],
+                &n(0),
+                &n(7),
+                &len(2),
+                &[0xAA, 0xBB],
+                &[7],
+                &summary_bytes(),
+            ],
+        );
+        let tick = Event::Feed {
+            node: NodeId(1),
+            input: None,
+            result: Fed::Stopped(StopReason::Overflow),
+            summary: summary(),
+        };
+        expect(tick, 6, &[&n(1), &[4], &[9], &summary_bytes()]);
+    }
+
+    #[test]
+    fn the_bytes_of_a_store() {
+        let record = Record {
+            hard_state: HardState {
+                term: Term(5),
+                vote: None,
+            },
+            body: RecordBody::Entries(vec![
+                Entry {
+                    index: LogIndex(3),
+                    term: Term(4),
+                    payload: Payload::Noop,
+                },
+                Entry {
+                    index: LogIndex(4),
+                    term: Term(5),
+                    payload: Payload::Command(vec![9]),
+                },
+            ]),
+        };
+        let event = Event::Store {
+            node: NodeId(1),
+            segment: 0,
+            sequence: 2,
+            record,
+        };
+        expect(
+            event,
+            7,
+            &[
+                &n(1),
+                &n(0),
+                &[1],
+                &n(2),
+                &n(5),
+                &[0],
+                &n(3),
+                &len(2),
+                &n(4),
+                &len(1),
+                &[0],
+                &n(5),
+                &len(2),
+                &[1, 9],
+                &[0],
+            ],
+        );
+    }
+
+    #[test]
+    fn the_bytes_of_a_message_sent() {
+        let event = Event::Send {
+            number: 6,
+            message: request_vote(),
+            way: Way::OnItsWay,
+            arrival: Some(900),
+            copy_arrival: None,
+        };
+        expect(
+            event,
+            8,
+            &[
+                &n(6),
+                &n(2),
+                &n(1),
+                &request_vote_bytes(),
+                &[3],
+                &[1],
+                &n(900),
+                &[0],
+            ],
+        );
+    }
+
+    #[test]
+    fn the_bytes_of_every_kind_of_message() {
+        let of = |body| {
+            let message = Message {
+                body,
+                ..request_vote()
+            };
+            let mut out = Vec::new();
+            put_message(&mut out, &message);
+            // Without the kind, sender, receiver and term.
+            (out[0], out[25..].to_vec())
+        };
+        assert_eq!(of(Body::VoteReply { granted: true }), (2, vec![1]));
+        let append = Body::AppendEntries {
+            prev_index: LogIndex(1),
+            prev_term: Term(2),
+            entries: Vec::new(),
+            commit: LogIndex(3),
+            round: Round(4),
+        };
+        let fields = [&n(1)[..], &n(2), &len(0), &n(3), &n(4)].concat();
+        assert_eq!(of(append), (3, fields));
+        let snapshot = Body::InstallSnapshot {
+            index: LogIndex(1),
+            term_at_index: Term(2),
+            round: Round(3),
+        };
+        assert_eq!(of(snapshot), (4, [n(1), n(2), n(3)].concat()));
+        let accepted = AppendOutcome::Accepted {
+            match_index: LogIndex(1),
+            round: Round(2),
+        };
+        let fields = [&[1][..], &n(1), &n(2)].concat();
+        assert_eq!(of(Body::AppendReply(accepted)), (5, fields));
+        let rejected = AppendOutcome::Rejected {
+            conflict_term: Term(1),
+            conflict_index: LogIndex(2),
+            round: Round(3),
+        };
+        let fields = [&[2][..], &n(1), &n(2), &n(3)].concat();
+        assert_eq!(of(Body::AppendReply(rejected)), (5, fields));
+        assert_eq!(
+            of(Body::AppendReply(AppendOutcome::StaleTerm)),
+            (5, vec![3])
+        );
+    }
+
+    #[test]
+    fn each_result_of_the_core_has_a_number_of_its_own() {
+        let stopped = |reason| Fed::Stopped(reason);
+        let all = [
+            (Fed::Done, 1),
+            (Fed::Ignored(Reason::Misaddressed), 2),
+            (Fed::Ignored(Reason::Malformed), 3),
+            (Fed::Ignored(Reason::Impossible), 4),
+            (Fed::Ignored(Reason::EarlierTerm), 5),
+            (Fed::Ignored(Reason::NotWaiting), 6),
+            (Fed::NotLeader { leader: None }, 7),
+            (Fed::TooLarge, 8),
+            (stopped(StopReason::Overflow), 9),
+            (
+                stopped(StopReason::LeaderHeardAnother {
+                    term: Term(1),
+                    other: NodeId(2),
+                }),
+                10,
+            ),
+            (
+                stopped(StopReason::TwoLeaders {
+                    term: Term(1),
+                    leader: NodeId(2),
+                    other: NodeId(3),
+                }),
+                11,
+            ),
+        ];
+        for (fed, number) in all {
+            assert_eq!(result_of(fed), number, "{fed:?}");
+        }
+    }
+
+    #[test]
+    fn the_bytes_of_an_arrival_and_an_apply() {
+        let arrive = Event::Arrive {
+            number: 6,
+            copy: false,
+            queued: true,
+        };
+        expect(arrive, 9, &[&n(6), &[0], &[0]]);
+        let down = Event::Arrive {
+            number: 6,
+            copy: true,
+            queued: false,
+        };
+        expect(down, 9, &[&n(6), &[1], &[1]]);
+        let apply = Event::Apply {
+            node: NodeId(1),
+            index: LogIndex(2),
+            term: Term(3),
+            checksum: 4,
+        };
+        expect(apply, 10, &[&n(1), &n(2), &n(3), &n(4)]);
+    }
+
+    #[test]
+    fn the_bytes_of_an_answer() {
+        let answer = |answer| Event::Answer {
+            node: NodeId(1),
+            client: 0,
+            request: RequestId(7),
+            answer,
+        };
+        expect(answer(Answer::Applied), 11, &[&n(1), &n(0), &n(7), &[1]]);
+        expect(answer(Answer::Unknown), 11, &[&n(1), &n(0), &n(7), &[2]]);
+        let leader = Some(NodeId(3));
+        let not_leader = answer(Answer::NotLeader { leader });
+        expect(not_leader, 11, &[&n(1), &n(0), &n(7), &[3, 1], &n(3)]);
+        expect(answer(Answer::TooLarge), 11, &[&n(1), &n(0), &n(7), &[4]]);
+    }
+
+    #[test]
+    fn the_bytes_of_an_advance_an_end_of_a_node_and_the_end_of_a_run() {
+        let advance = Event::Advance {
+            node: NodeId(1),
+            summary: summary(),
+        };
+        expect(advance, 12, &[&n(1), &summary_bytes()]);
+        let ended = Event::Ended {
+            node: NodeId(1),
+            start: 2,
+            exit_code: 22,
+        };
+        expect(ended, 15, &[&n(1), &n(2), &[22]]);
+        let end = Event::End {
+            passed: true,
+            events: 3,
+        };
+        expect(end, 17, &[&[0], &n(3)]);
+    }
+
+    #[test]
+    fn xxh64_gives_the_published_values() {
+        assert_eq!(XxHash64::oneshot(0, b""), 0xEF46_DB37_51D8_E999);
+        assert_eq!(XxHash64::oneshot(0, b"abc"), 0x44BC_2CF5_AD77_0999);
+        let long = b"Nobody inspects the spammish repetition";
+        assert_eq!(XxHash64::oneshot(0, long), 0xFBCE_A83C_8A37_8BF1);
+    }
+
+    fn end(events: u64) -> Event {
+        Event::End {
+            passed: true,
+            events,
+        }
+    }
+
+    #[test]
+    fn the_hash_is_xxh64_over_all_bytes_in_order() {
+        let mut trace = Trace::default();
+        trace.push(10, end(1));
+        trace.push(20, end(2));
+        assert_eq!(trace.events()[1].number, 1);
+        let mut bytes = Vec::new();
+        for traced in trace.events() {
+            encode(traced, &mut bytes);
+        }
+        assert_ne!(bytes, Vec::<u8>::new());
+        assert_eq!(trace.hash(), XxHash64::oneshot(0, &bytes));
+    }
+
+    #[test]
+    fn one_difference_is_named() {
+        let list = |last| {
+            let mut trace = Trace::default();
+            trace.push(10, end(1));
+            trace.push(20, end(last));
+            trace
+        };
+        let (a, b) = (list(2), list(3));
+        assert_eq!(first_difference(a.events(), b.events()), Some(1));
+        assert_eq!(first_difference(a.events(), a.events()), None);
+        assert_eq!(first_difference(a.events(), &b.events()[..1]), Some(1));
+        assert_ne!(a.hash(), b.hash());
+    }
+}

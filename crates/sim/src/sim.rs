@@ -1,7 +1,7 @@
 //! The loop of the simulator: events in the order of virtual time, and the nodes they reach
 //! (Sim 4.1, 4.2).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use crabraft_core::{Config, ENTRY_OVERHEAD, MAX_COMMAND_BYTES, Message, NodeId, Role, Status};
 use crabraft_node::{Answer, Ended, Exit, Input, Node, RequestId, Step, create};
@@ -9,6 +9,7 @@ use crabraft_node::{Answer, Ended, Exit, Input, Node, RequestId, Step, create};
 use crate::network::{Internal, Network};
 use crate::rng::core_seed;
 use crate::settings::{Refused, Settings, TICK};
+use crate::trace::{self, StartResult, Summary, Trace, Way};
 
 /// Reaching this number of events fails a run.
 pub const MAX_EVENTS: u64 = 1_000_000;
@@ -37,9 +38,16 @@ pub struct Sent {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Event {
-    Arrive(Message),
-    Tick { node: NodeId, start: u64 },
-    SyncOver { node: NodeId, start: u64 },
+    /// The number of the message, and the message.
+    Arrive(u64, Message),
+    Tick {
+        node: NodeId,
+        start: u64,
+    },
+    SyncOver {
+        node: NodeId,
+        start: u64,
+    },
 }
 
 #[derive(Debug)]
@@ -50,19 +58,24 @@ struct Slot {
     busy: bool,
     /// Grows with every start. Events of an earlier start are ignored.
     start: u64,
+    /// What waits in the node's queue, so that the trace can say what was fed.
+    inbox: VecDeque<Input>,
 }
 
 /// Keeps what leaves a node during one step.
 #[derive(Default)]
-struct Outbox(Vec<Message>);
+struct Outbox {
+    messages: Vec<Message>,
+    answers: Vec<(RequestId, Answer)>,
+}
 
 impl Exit for Outbox {
     fn send(&mut self, message: Message) {
-        self.0.push(message);
+        self.messages.push(message);
     }
 
-    fn answer(&mut self, _: RequestId, _: Answer) {
-        // Nothing is proposed yet, so there is no one to tell.
+    fn answer(&mut self, request: RequestId, answer: Answer) {
+        self.answers.push((request, answer));
     }
 }
 
@@ -81,6 +94,7 @@ pub struct Sim {
     network: Network,
     drops: Vec<Filter>,
     sent: Vec<Sent>,
+    trace: Trace,
 }
 
 impl Sim {
@@ -89,6 +103,18 @@ impl Sim {
     /// # Errors
     /// Refused settings, or a node that does not start.
     pub fn new(seed: u64, settings: Settings) -> Result<Self, Failure> {
+        Self::with_core_seeds(seed, settings, |id| core_seed(seed, id))
+    }
+
+    /// Like `new`, with other seeds for the cores.
+    ///
+    /// # Errors
+    /// Refused settings, or a node that does not start.
+    pub fn with_core_seeds(
+        seed: u64,
+        settings: Settings,
+        core_seeds: impl Fn(NodeId) -> u64,
+    ) -> Result<Self, Failure> {
         settings.check()?;
         let mut sim = Self {
             max_events: MAX_EVENTS,
@@ -100,8 +126,14 @@ impl Sim {
             network: Network::new(seed, settings.calm_delay),
             drops: Vec::new(),
             sent: Vec::new(),
+            trace: Trace::default(),
             settings,
         };
+        let begin = trace::Event::Begin {
+            seed,
+            settings: Box::new(sim.settings.clone()),
+        };
+        sim.record(begin);
         let members: Vec<NodeId> = (1..=sim.settings.nodes).map(NodeId).collect();
         for (&id, &first_tick) in members.iter().zip(&sim.settings.first_ticks.clone()) {
             // The switch and the batch limits have no effect yet.
@@ -114,16 +146,22 @@ impl Sim {
                 max_batch_bytes: MAX_COMMAND_BYTES + ENTRY_OVERHEAD,
                 max_batch_entries: 1024,
             };
-            let node = Node::start(create(), config, core_seed(seed, id)).map_err(|failed| {
-                Failure::Start {
+            let node =
+                Node::start(create(), config, core_seeds(id)).map_err(|failed| Failure::Start {
                     node: id.0,
                     error: failed.error.to_string(),
-                }
-            })?;
+                })?;
+            let result = StartResult::Started(summary(&node));
+            sim.record(trace::Event::Start {
+                node: id,
+                start: 1,
+                result,
+            });
             let slot = Slot {
                 node: Some(Box::new(node)),
                 busy: false,
                 start: 1,
+                inbox: VecDeque::new(),
             };
             sim.nodes.insert(id, slot);
             sim.push(first_tick, Event::Tick { node: id, start: 1 });
@@ -158,6 +196,22 @@ impl Sim {
         &self.sent
     }
 
+    /// Every event so far.
+    #[must_use]
+    pub fn trace(&self) -> &Trace {
+        &self.trace
+    }
+
+    /// Writes the last event of the run.
+    pub fn finish(&mut self, passed: bool) {
+        let events = self.trace.events().len() as u64;
+        self.record(trace::Event::End { passed, events });
+    }
+
+    fn record(&mut self, event: trace::Event) {
+        self.trace.push(self.now, event);
+    }
+
     /// Loses the next message that matches. It keeps its place on the link, so that no other
     /// message gets another fate.
     pub fn drop_next(&mut self, matches: impl Fn(&Message) -> bool + 'static) {
@@ -168,6 +222,7 @@ impl Sim {
     pub fn take_down(&mut self, node: NodeId) {
         if let Some(slot) = self.nodes.get_mut(&node) {
             (slot.node, slot.busy) = (None, false);
+            slot.inbox.clear();
         }
     }
 
@@ -215,13 +270,22 @@ impl Sim {
 
     fn handle(&mut self, event: Event) -> Result<(), Failure> {
         match event {
-            Event::Arrive(message) => {
+            Event::Arrive(number, message) => {
                 let id = message.to;
+                let slot = self.nodes.get_mut(&id);
                 // A node that is down loses the message. One that has restarted gets it.
-                let Some((node, _)) = self.up(id, None) else {
-                    return Ok(());
-                };
-                node.enqueue(Input::Message(message));
+                let queued = slot.and_then(|slot| {
+                    let node = slot.node.as_mut()?;
+                    let input = Input::Message(message);
+                    node.enqueue(input.clone());
+                    slot.inbox.push_back(input);
+                    Some(())
+                });
+                self.record(trace::Event::Arrive {
+                    number,
+                    copy: false,
+                    queued: queued.is_some(),
+                });
                 self.work(id)
             }
             Event::Tick { node: id, start } => {
@@ -252,16 +316,33 @@ impl Sim {
                 return Ok(());
             }
             let mut outbox = Outbox::default();
+            let waiting = node.queued();
             let step = node.step(&mut outbox);
+            let fed_input = node.queued() < waiting;
             // One `Store` for each `Ready`, until a `Ready` is split into several records.
             let stored = step == Step::Store;
             *busy = stored;
-            for message in outbox.0 {
+            let slot = self.nodes.get_mut(&id).expect("it was just stepped");
+            let start = slot.start;
+            let input = fed_input.then(|| slot.inbox.pop_front()).flatten();
+            let node = slot.node.as_deref().expect("it was just stepped");
+            if let Some(event) = step_event(node, id, start, &step, input) {
+                self.record(event);
+            }
+            for (request, answer) in outbox.answers {
+                self.record(trace::Event::Answer {
+                    node: id,
+                    // Before sessions there is no client.
+                    client: 0,
+                    request,
+                    answer,
+                });
+            }
+            for message in outbox.messages {
                 self.send(message)?;
             }
             match step {
                 Step::Store => {
-                    let start = self.nodes[&id].start;
                     let over = self.now + self.settings.sync_time;
                     self.push(over, Event::SyncOver { node: id, start });
                 }
@@ -274,14 +355,26 @@ impl Sim {
 
     fn send(&mut self, message: Message) -> Result<(), Failure> {
         let fate = self.network.send(message.from, message.to, self.now)?;
+        let number = self.sent.len() as u64;
         let dropped = self.drops.iter().position(|matches| matches(&message));
         let arrival = if let Some(filter) = dropped {
             drop(self.drops.remove(filter));
             None
         } else {
-            self.push(fate.arrival, Event::Arrive(message.clone()));
+            self.push(fate.arrival, Event::Arrive(number, message.clone()));
             Some(fate.arrival)
         };
+        self.record(trace::Event::Send {
+            number,
+            message: message.clone(),
+            way: if arrival.is_some() {
+                Way::OnItsWay
+            } else {
+                Way::Lost
+            },
+            arrival,
+            copy_arrival: None,
+        });
         self.sent.push(Sent {
             at: self.now,
             message,
@@ -289,6 +382,68 @@ impl Sim {
         });
         Ok(())
     }
+}
+
+fn summary(node: &Node) -> Summary {
+    let status = node.status();
+    Summary {
+        role: status.role,
+        term: status.term,
+        vote: status.vote,
+        commit: status.commit,
+        applied: status.applied,
+        persisted: status.persisted,
+        last: node.log().last_index(),
+    }
+}
+
+/// What the trace says about one step. `None` for the steps whose messages or answers are
+/// the events.
+fn step_event(
+    node: &Node,
+    id: NodeId,
+    start: u64,
+    step: &Step,
+    input: Option<Input>,
+) -> Option<trace::Event> {
+    let event = match step {
+        Step::Feed(result) => trace::Event::Feed {
+            node: id,
+            input,
+            result: *result,
+            summary: summary(node),
+        },
+        Step::Store => trace::Event::Store {
+            node: id,
+            // There are no segments yet.
+            segment: 0,
+            sequence: node.disk().records().count() as u64,
+            record: node.disk().records().last()?.clone(),
+        },
+        Step::Apply => {
+            let index = node.state().applied();
+            trace::Event::Apply {
+                node: id,
+                index,
+                term: node.log().term_at(index)?,
+                checksum: node.state().checksum(),
+            }
+        }
+        Step::Advance => trace::Event::Advance {
+            node: id,
+            summary: summary(node),
+        },
+        Step::Ended(reason) => trace::Event::Ended {
+            node: id,
+            start,
+            exit_code: match reason {
+                Ended::Storage(_) => 21,
+                Ended::Core(_) | Ended::Broken(_) => 22,
+            },
+        },
+        Step::Send | Step::Answer | Step::Idle => return None,
+    };
+    Some(event)
 }
 
 #[cfg(test)]
@@ -346,7 +501,7 @@ mod tests {
     fn a_store_makes_the_node_busy_for_the_sync_time() {
         let mut sim = cluster(3);
         sim.events.clear();
-        sim.handle(Event::Arrive(vote_request())).unwrap();
+        sim.handle(Event::Arrive(0, vote_request())).unwrap();
         assert_eq!(sim.sent(), [], "nothing leaves before the sync is over");
         let waiting: Vec<_> = sim
             .events
@@ -361,12 +516,12 @@ mod tests {
     #[test]
     fn a_busy_node_keeps_messages_and_one_tick() {
         let mut sim = cluster(3);
-        sim.handle(Event::Arrive(vote_request())).unwrap();
+        sim.handle(Event::Arrive(0, vote_request())).unwrap();
         let second = Message {
             term: Term(6),
             ..vote_request()
         };
-        sim.handle(Event::Arrive(second)).unwrap();
+        sim.handle(Event::Arrive(1, second)).unwrap();
         sim.handle(TICK_OF_NODE).unwrap();
         sim.handle(TICK_OF_NODE).unwrap();
         let status = sim.status(NODE).unwrap();
@@ -382,7 +537,7 @@ mod tests {
         assert!(sim.status(NODE).is_some(), "it is up first");
         sim.take_down(NODE);
         let waiting = sim.events.len();
-        sim.handle(Event::Arrive(vote_request())).unwrap();
+        sim.handle(Event::Arrive(0, vote_request())).unwrap();
         sim.handle(TICK_OF_NODE).unwrap();
         assert_eq!(sim.status(NODE), None);
         assert_eq!(sim.sent(), []);
@@ -402,13 +557,54 @@ mod tests {
     fn the_last_place_is_full_then_the_run_fails() {
         let mut sim = cluster(3);
         sim.network.places.insert((NODE, NodeId(2)), (0, PLACES));
-        sim.handle(Event::Arrive(vote_request())).unwrap();
+        sim.handle(Event::Arrive(0, vote_request())).unwrap();
         let full = Internal::PlacesFull {
             from: 1,
             to: 2,
             time: 0,
         };
         assert_eq!(sim.handle(SYNC_OVER), Err(Failure::Internal(full)));
+    }
+
+    fn name(event: &trace::Event) -> String {
+        let text = format!("{event:?}");
+        text.split([' ', '(']).next().unwrap_or_default().to_owned()
+    }
+
+    #[test]
+    fn the_events_of_a_vote_are_these() {
+        let mut sim = cluster(3);
+        sim.handle(Event::Arrive(0, vote_request())).unwrap();
+        sim.handle(SYNC_OVER).unwrap();
+        let events = sim.trace().events();
+        let names: Vec<String> = events.iter().map(|traced| name(&traced.event)).collect();
+        let expected = [
+            "Begin", "Start", "Start", "Start", "Arrive", "Feed", "Store", "Send", "Advance",
+        ];
+        assert_eq!(names, expected);
+        let trace::Event::Feed { input, summary, .. } = &events[5].event else {
+            panic!("{:?}", events[5]);
+        };
+        assert_eq!(*input, Some(Input::Message(vote_request())));
+        assert_eq!(summary.term, Term(5));
+        let trace::Event::Store { sequence, .. } = events[6].event else {
+            panic!("{:?}", events[6]);
+        };
+        assert_eq!(sequence, 1);
+    }
+
+    #[test]
+    fn a_broken_feed_writes_event_15_and_no_event_6() {
+        let mut sim = cluster(3);
+        let node = sim.up(NODE, None).unwrap().0;
+        let step = Step::Ended(Ended::Broken(crabraft_core::Error::ReadyOutstanding));
+        let input = Some(Input::Message(vote_request()));
+        let ended = trace::Event::Ended {
+            node: NODE,
+            start: 1,
+            exit_code: 22,
+        };
+        assert_eq!(step_event(node, NODE, 1, &step, input), Some(ended));
     }
 
     #[test]

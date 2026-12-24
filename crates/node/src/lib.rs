@@ -241,6 +241,18 @@ impl Node {
         }
     }
 
+    /// How many inputs wait to be fed.
+    #[must_use]
+    pub fn queued(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// The log as it is on disk, to read.
+    #[must_use]
+    pub fn disk(&self) -> &MemLog {
+        &self.log
+    }
+
     #[must_use]
     pub fn status(&self) -> Status {
         self.core.status()
@@ -460,6 +472,21 @@ mod tests {
         node.tick();
         node.turn = Turn::Tick;
         expect_broken(node);
+    }
+
+    #[test]
+    fn the_waiting_inputs_and_the_records_can_be_read() {
+        let mut node = started();
+        assert_eq!((node.queued(), node.disk().records().count()), (0, 0));
+        node.enqueue(Input::Propose {
+            request: RequestId(1),
+            command: vec![1],
+        });
+        node.enqueue(Input::Propose {
+            request: RequestId(2),
+            command: vec![2],
+        });
+        assert_eq!(node.queued(), 2);
     }
 
     #[test]

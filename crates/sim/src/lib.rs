@@ -4,6 +4,7 @@ pub mod network;
 pub mod rng;
 pub mod settings;
 mod sim;
+pub mod trace;
 
 use settings::{Settings, TICK};
 pub use sim::{Failure, MAX_EVENTS, Sent, Sim};
