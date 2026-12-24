@@ -142,7 +142,10 @@ fn the_row_advance_runs_its_checks_in_order() {
 #[test]
 fn the_row_start_runs_its_checks_in_order() {
     let ran = three().started(follower(1, 3, None), 1);
-    assert_eq!(ran, Ok(vec![ElectionSafety, C4, StoredState]));
+    assert_eq!(
+        ran,
+        Ok(vec![OneVotePerTerm, ElectionSafety, C4, StoredState])
+    );
 }
 
 #[test]
@@ -335,6 +338,16 @@ fn a_second_vote_after_a_restart_is_found() {
     assert_eq!(broken(found), OneVotePerTerm);
 }
 
+/// The start has synced the log, so the vote that recovery found is a stored one.
+#[test]
+fn a_second_vote_found_at_a_start_breaks_one_vote_per_term() {
+    let mut checker = three();
+    checker.stored(follower(1, 3, Some(2)), 1).unwrap();
+    checker.before_send(&granted(1, 2, 3), 2).unwrap();
+    let found = checker.started(follower(1, 3, Some(3)), 3);
+    assert_eq!(broken(found), OneVotePerTerm);
+}
+
 /// H15: node 1 leads term 3 and restarts, then node 2 leads term 3.
 #[test]
 fn a_second_leader_after_a_restart_is_found() {
@@ -427,6 +440,7 @@ fn a_restarted_voter_is_checked_and_passes() {
     sim.run_until(sim.now() + 2 * TICK, |_| false).unwrap();
     let ran = sim.start_again(voter, entry_stream(0, 0).0);
     let start_row = [
+        Property::OneVotePerTerm,
         Property::ElectionSafety,
         Property::C4,
         Property::StoredState,

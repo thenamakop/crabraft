@@ -592,7 +592,7 @@ The steps are those of section 3.1. Within a row, the order is the one given her
 | **Receive** (Phase 8) | | The same as after *Feed* |
 | **Compact** (Phase 8) | | C5 for the file of the new position. Then the same as after *Feed* |
 | **Clean up** (Phase 8), for each deleted file | No running transfer reads the file | The first step of recovery reads what a killed process would find now. It must not refuse, and it must give the term, vote, snapshot position and log of the running core |
-| **Start** of a node | | *Restart:* the state of the new core is one of the two that are allowed, see below. Then as after *Advance*, and Stored state |
+| **Start** of a node | | First, *One vote per term* for the vote that recovery found: the start has synced the log, so it is a stored vote. *Restart:* the state of the new core is one of the two that are allowed, see below. Then as after *Advance*, and Stored state |
 
 **An answer is compared with its own copy.** A client may send the same request to two nodes, or twice to one, and all copies carry the same number. So the loop gives the exit the identity of the copy: the node with the `ReadId`, or with the pair of index and term. If the answers were found by client and number, a correct late answer to the first copy would be compared with the second one.
 

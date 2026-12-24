@@ -159,8 +159,14 @@ impl Checker {
         let id = view.status.id;
         // Nothing of the earlier start is left to compare with.
         self.views.remove(&id);
+        // The start has synced the log, so the vote that recovery found is a stored one.
+        if let Some(candidate) = view.durable.vote {
+            let at = At::new(Row::Start, id, event);
+            self.one_vote(&at, view.durable.term, candidate)?;
+        }
         self.record_own_vote(&view, event);
-        let mut ran = self.after_input(view, Row::Start, event, Vec::new())?;
+        let ran = vec![Property::OneVotePerTerm];
+        let mut ran = self.after_input(view, Row::Start, event, ran)?;
         ran.push(Property::StoredState);
         if let Some(view) = self.views.get(&id) {
             stored_state(&At::new(Row::Start, id, event), view)?;
