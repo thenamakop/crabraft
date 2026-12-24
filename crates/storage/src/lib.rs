@@ -1,4 +1,4 @@
-//! Write-ahead log, hard state and snapshots.
+//! Write-ahead log, recovery and snapshots.
 
 #[cfg(test)]
 mod tests {

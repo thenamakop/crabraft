@@ -1,6 +1,6 @@
 [package]
 name = "crabraft-storage"
-description = "Write-ahead log, hard state and snapshots."
+description = "Write-ahead log, recovery and snapshots."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

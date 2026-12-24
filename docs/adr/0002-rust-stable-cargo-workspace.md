@@ -1,7 +1,7 @@
 # ADR 0002: Build in stable Rust as a Cargo workspace of small crates
 
-- Status: Proposed (resolve in Phase 1; Phase 0 confirms toolchain facts)
-- Date: 2026-12-21
+- Status: Accepted
+- Date: 2026-12-24 (proposed on 2026-12-21)
 - Deciders: Maulik Gupta
 
 ## Context
@@ -16,10 +16,12 @@ The consensus core must be deterministic and free of I/O, while the server needs
 | Workspace of focused crates | Enforced boundaries; faster incremental builds; clear ownership | More manifests |
 | Nightly toolchain | Access to unstable features (for example fuzzing tools) | Breakage; not needed for v0.1.0 |
 
-## Decision (proposed)
+## Decision
 
-A Cargo workspace with the crates listed in PLAN 4.1, on the installed stable toolchain pinned in `rust-toolchain.toml`, edition 2024 if the toolchain supports it, workspace-wide lints with `unsafe_code = "forbid"`, and `publish = false` on every crate.
+A Cargo workspace of nine small crates, listed in [PLAN 4.1](../PLAN.md). The ninth is `crabraft-node`, the loop around the core that writes, syncs, sends, applies and answers in a fixed order. The simulator, the server and the Maelstrom adapter share it, so the order that is tested is the order that runs ([simulation design](../designs/simulation-and-checking.md), section 3.1).
+
+Stable Rust, pinned to 1.99.1 in `rust-toolchain.toml`, edition 2024, workspace-wide lints with `unsafe_code = "forbid"`, and `publish = false` on every crate.
 
 ## Consequences
 
-Phase 0 adds a check that `crabraft-core` has no tokio, std::fs or std::net dependency. Upgrading the toolchain is a deliberate change with its own commit.
+`crabraft-core` builds without the standard library, and since Phase 0 CI checks that it doesn't depend on tokio. Phase 2 adds the same dependency check for `crabraft-node`, with a ban on files, network, clocks and threads, and a check that `crabraft-check` depends on no other crate of this workspace. Upgrading the toolchain is a deliberate change with its own commit.
