@@ -93,6 +93,8 @@ name = "crabraft-sim"
 version = "0.1.0"
 dependencies = [
  "crabraft-core",
+ "crabraft-node",
+ "crabraft-storage",
  "rand_chacha",
  "thiserror",
 ]

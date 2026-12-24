@@ -38,7 +38,12 @@ pub fn stream(seed: u64, number: u64) -> ChaCha8Rng {
 /// A number below `n`: the upper 64 bits of a random `u64` times `n`. It always takes exactly
 /// one `u64`.
 pub fn below(rng: &mut ChaCha8Rng, n: u64) -> u64 {
-    let product = u128::from(rng.next_u64()) * u128::from(n);
+    scale(rng.next_u64(), n)
+}
+
+/// The value below `n` that the random `x` stands for.
+pub(crate) fn scale(x: u64, n: u64) -> u64 {
+    let product = u128::from(x) * u128::from(n);
     (product >> 64) as u64
 }
 
