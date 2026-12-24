@@ -55,13 +55,13 @@ impl MemLog {
         self.synced.extend(record.filter(|_| keep_unsynced));
     }
 
-    /// Every record that a read shows, in order.
     /// What a power failure would certainly leave.
     #[must_use]
     pub fn synced(&self) -> &[Record] {
         &self.synced
     }
 
+    /// Every record that a read shows, in order.
     pub fn records(&self) -> impl Iterator<Item = &Record> {
         self.synced.iter().chain(&self.unsynced)
     }
