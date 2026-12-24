@@ -12,6 +12,7 @@ use crabraft_node::{Answer, Fed, Input, RequestId};
 use crabraft_storage::{Body as RecordBody, Record};
 use twox_hash::XxHash64;
 
+use crate::schedule::{Entry as Scheduled, Fault, Shape, Target};
 use crate::settings::Settings;
 
 /// The version of the trace format.
@@ -51,6 +52,7 @@ pub enum Event {
     Begin {
         seed: u64,
         settings: Box<Settings>,
+        schedule: Vec<Scheduled>,
     },
     Start {
         node: NodeId,
@@ -274,7 +276,124 @@ fn put_input(out: &mut Vec<u8>, input: Option<&Input>) {
     }
 }
 
-/// All settings in the order of Sim 6.4, and then the entries of the schedule.
+/// The entries in their order: number, time, kind and the arguments in the order of Sim 6.2.
+fn put_schedule(out: &mut Vec<u8>, schedule: &[Scheduled]) {
+    put_len(out, schedule.len());
+    for entry in schedule {
+        put_u64(out, entry.number);
+        put_u64(out, entry.at);
+        put_fault(out, &entry.fault);
+    }
+}
+
+/// The leader is a node that isn't named.
+fn put_target(out: &mut Vec<u8>, target: Target) {
+    put_option(
+        out,
+        match target {
+            Target::Leader => None,
+            Target::Node(node) => Some(node.0),
+        },
+    );
+}
+
+/// The kinds are numbered in the order of Sim 6.2: 2 is a storage error and 9 an operation.
+fn put_fault(out: &mut Vec<u8>, fault: &Fault) {
+    match fault {
+        Fault::Crash {
+            target,
+            power,
+            k,
+            restart_after,
+        } => {
+            put_u8(out, 1);
+            put_target(out, *target);
+            put_u8(out, *power);
+            put_u64(out, *k);
+            put_u64(out, *restart_after);
+        }
+        Fault::Pause { target, duration } => {
+            put_u8(out, 3);
+            put_target(out, *target);
+            put_u64(out, *duration);
+        }
+        Fault::SlowDisk {
+            target,
+            duration,
+            sync_time,
+        } => {
+            put_u8(out, 4);
+            put_target(out, *target);
+            put_u64(out, *duration);
+            put_u64(out, *sync_time);
+        }
+        Fault::TickRate {
+            target,
+            duration,
+            period,
+        } => {
+            put_u8(out, 5);
+            put_target(out, *target);
+            put_u64(out, *duration);
+            put_u64(out, *period);
+        }
+        Fault::Partition {
+            shape,
+            flag,
+            order,
+            target,
+            duration,
+        } => {
+            put_u8(out, 6);
+            let shape: u8 = match shape {
+                Shape::Halves => 1,
+                Shape::Alone => 2,
+                Shape::Majority => 3,
+                Shape::Bridge => 4,
+                Shape::OneWay => 5,
+            };
+            put_u8(out, shape);
+            put_u8(out, *flag);
+            put_len(out, order.len());
+            for node in order {
+                put_u64(out, node.0);
+            }
+            put_target(out, *target);
+            put_u64(out, *duration);
+        }
+        Fault::Weather {
+            link,
+            duration,
+            loss,
+            doubling,
+            delay_max,
+        } => {
+            put_u8(out, 7);
+            put_u8(out, link.is_some());
+            if let Some((from, to)) = link {
+                put_u64(out, from.0);
+                put_u64(out, to.0);
+            }
+            for value in [duration, loss, doubling, delay_max] {
+                put_u64(out, *value);
+            }
+        }
+        Fault::Hold {
+            from,
+            to,
+            duration,
+            all,
+        } => {
+            put_u8(out, 8);
+            put_u64(out, from.0);
+            put_u64(out, to.0);
+            put_u64(out, *duration);
+            put_u8(out, *all);
+        }
+    }
+}
+
+/// All settings in the order of Sim 6.4.
 fn put_settings(out: &mut Vec<u8>, settings: &Settings) {
     put_u64(out, settings.nodes);
     put_len(out, settings.switch.len());
@@ -305,8 +424,6 @@ fn put_settings(out: &mut Vec<u8>, settings: &Settings) {
     for &first in &settings.first_ticks {
         put_u64(out, first);
     }
-    // There is no schedule yet.
-    put_len(out, 0);
 }
 
 fn put_start_result(out: &mut Vec<u8>, result: &StartResult) {
@@ -381,17 +498,24 @@ fn kind_of(event: &Event) -> u8 {
     }
 }
 
+fn put_begin(out: &mut Vec<u8>, seed: u64, settings: &Settings, schedule: &[Scheduled]) {
+    out.extend_from_slice(&VERSION.to_le_bytes());
+    put_u64(out, seed);
+    put_settings(out, settings);
+    put_schedule(out, schedule);
+}
+
 /// Appends the bytes of one event.
 pub fn encode(traced: &Traced, out: &mut Vec<u8>) {
     put_u8(out, kind_of(&traced.event));
     put_u64(out, traced.number);
     put_u64(out, traced.time);
     match &traced.event {
-        Event::Begin { seed, settings } => {
-            out.extend_from_slice(&VERSION.to_le_bytes());
-            put_u64(out, *seed);
-            put_settings(out, settings);
-        }
+        Event::Begin {
+            seed,
+            settings,
+            schedule,
+        } => put_begin(out, *seed, settings, schedule),
         Event::Start {
             node,
             start,
@@ -615,6 +739,7 @@ mod tests {
         let event = Event::Begin {
             seed: 9,
             settings: Box::new(settings),
+            schedule: Vec::new(),
         };
         let row = [
             n(1),
@@ -654,6 +779,124 @@ mod tests {
                 &len(0),
             ],
         );
+    }
+
+    /// One entry of each kind, numbered and timed from 0 and 100.
+    fn one_of_each_fault() -> Vec<Scheduled> {
+        let node = Target::Node(NodeId(2));
+        let faults = [
+            Fault::Crash {
+                target: Target::Leader,
+                power: true,
+                k: 3,
+                restart_after: 4000,
+            },
+            Fault::Pause {
+                target: node,
+                duration: 11,
+            },
+            Fault::SlowDisk {
+                target: node,
+                duration: 12,
+                sync_time: 13,
+            },
+            Fault::TickRate {
+                target: node,
+                duration: 14,
+                period: 15,
+            },
+            Fault::Partition {
+                shape: Shape::OneWay,
+                flag: true,
+                order: vec![NodeId(3), NodeId(1)],
+                target: node,
+                duration: 16,
+            },
+            Fault::Weather {
+                link: Some((NodeId(1), NodeId(3))),
+                duration: 17,
+                loss: 18,
+                doubling: 19,
+                delay_max: 20,
+            },
+            Fault::Hold {
+                from: NodeId(3),
+                to: NodeId(1),
+                duration: 21,
+                all: false,
+            },
+        ];
+        faults
+            .into_iter()
+            .zip(0..)
+            .map(|(fault, number)| Scheduled {
+                number,
+                at: 100 + number,
+                fault,
+            })
+            .collect()
+    }
+
+    /// The list after the settings: number, time, kind and the arguments in the order of
+    /// Sim 6.2. A target that is the leader is an absent node.
+    #[test]
+    fn the_bytes_of_the_schedule_in_the_begin_of_a_run() {
+        let schedule = one_of_each_fault();
+        let settings = Box::new(Settings::script(1));
+        let mut bytes = Vec::new();
+        let event = Event::Begin {
+            seed: 9,
+            settings,
+            schedule,
+        };
+        encode(
+            &Traced {
+                number: 0,
+                time: 0,
+                event,
+            },
+            &mut bytes,
+        );
+        let listed = [
+            &len(7)[..],
+            // Crash: no node, power, k, time until restart.
+            &[&n(0)[..], &n(100), &[1], &[0], &[1], &n(3), &n(4000)].concat(),
+            &[&n(1)[..], &n(101), &[3], &[1], &n(2), &n(11)].concat(),
+            &[&n(2)[..], &n(102), &[4], &[1], &n(2), &n(12), &n(13)].concat(),
+            &[&n(3)[..], &n(103), &[5], &[1], &n(2), &n(14), &n(15)].concat(),
+            // Partition: shape, flag, order, target, duration.
+            &[
+                &n(4)[..],
+                &n(104),
+                &[6],
+                &[5],
+                &[1],
+                &len(2),
+                &n(3),
+                &n(1),
+                &[1],
+                &n(2),
+                &n(16),
+            ]
+            .concat(),
+            // Weather: the link, then duration, loss, doubling and the largest delay.
+            &[
+                &n(5)[..],
+                &n(105),
+                &[7],
+                &[1],
+                &n(1),
+                &n(3),
+                &n(17),
+                &n(18),
+                &n(19),
+                &n(20),
+            ]
+            .concat(),
+            &[&n(6)[..], &n(106), &[8], &n(3), &n(1), &n(21), &[0]].concat(),
+        ]
+        .concat();
+        assert!(bytes.ends_with(&listed), "{bytes:?}");
     }
 
     #[test]

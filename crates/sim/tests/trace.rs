@@ -7,22 +7,22 @@ use crabraft_sim::{Sim, run_into};
 /// The hashes of the seeds from 0 to 15. A constant changes only in a commit that is meant to
 /// change the product, the simulator, the generator or the trace format, and says which.
 const HASHES: [u64; 16] = [
-    0x83f0_3280_f141_503c,
-    0x94ee_a045_64aa_5aaa,
-    0x5ced_7593_c707_c6d0,
-    0x27f8_227f_6a1d_f47c,
+    0x6574_0432_2c16_9d43,
+    0x0147_2275_31b3_58ef,
+    0x42bc_3f29_9f65_692c,
+    0x63d8_722f_a967_aa2d,
     0xf54d_eb1a_9b62_0dd4,
-    0x9af9_fa13_5cd4_cb24,
-    0xc5b5_cb72_19eb_571d,
-    0xa5a8_8802_04d0_38ed,
-    0xe2cb_4e2e_9139_ec33,
-    0xbb98_5427_1a67_cb75,
-    0x8d3e_bdf5_549a_c81b,
-    0x3b29_61ff_5043_2172,
-    0xdd6d_0a44_a2d2_e06b,
-    0x3e06_79dc_f65d_86cb,
-    0x94cc_87a5_ae2c_de7f,
-    0x36a0_88cb_3308_496f,
+    0x7157_f5ce_43a9_287a,
+    0x7315_cf59_1d10_1d38,
+    0xc01a_d2f0_837c_e8f7,
+    0x7344_e4a9_546a_759c,
+    0xa57d_0c0a_2d35_767c,
+    0x2ebb_a157_8046_e20c,
+    0x9f71_2aa6_9695_2daf,
+    0xb1f5_afc7_8709_2114,
+    0x30b3_3181_958a_9706,
+    0x68bd_46ce_de77_568b,
+    0xe8d2_5fed_1584_5736,
 ];
 
 fn traced(seed: u64) -> Sim {

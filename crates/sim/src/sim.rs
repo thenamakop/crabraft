@@ -12,6 +12,7 @@ use crate::checks::{Checked, Checker, Property, Violation};
 use crate::network::{Internal, Network};
 use crate::record::Record;
 use crate::rng::core_seed;
+use crate::schedule::{self, Entry, Invalid};
 use crate::settings::{Refused, Settings, TICK};
 use crate::trace::{self, StartResult, Summary, Trace, Way};
 use crate::view::View;
@@ -37,6 +38,8 @@ pub enum Failure {
     Refused(#[from] Refused),
     #[error(transparent)]
     Internal(#[from] Internal),
+    #[error(transparent)]
+    Schedule(#[from] Invalid),
     #[error("the run reached the maximum of {1} {0}")]
     MaxEvents(Limit, u64),
     #[error("node {node} ended: {reason}")]
@@ -137,10 +140,11 @@ pub struct Sim {
     planted: Option<(u64, Plant)>,
     checker: Checker,
     checked_at_end: Vec<Property>,
+    schedule: Vec<Entry>,
 }
 
 impl Sim {
-    /// Creates the nodes and starts them, without faults.
+    /// Creates the nodes and starts them. There are no faults: the schedule is empty.
     ///
     /// # Errors
     /// Refused settings, or a node that does not start.
@@ -157,7 +161,29 @@ impl Sim {
         settings: Settings,
         core_seeds: impl Fn(NodeId) -> u64,
     ) -> Result<Self, Failure> {
+        Self::build(seed, settings, Vec::new(), core_seeds)
+    }
+
+    /// Like `new`, with the faults of a schedule.
+    ///
+    /// # Errors
+    /// Refused settings, a schedule that isn't valid, or a node that does not start.
+    pub fn with_schedule(
+        seed: u64,
+        settings: Settings,
+        schedule: Vec<Entry>,
+    ) -> Result<Self, Failure> {
+        Self::build(seed, settings, schedule, |id| core_seed(seed, id))
+    }
+
+    fn build(
+        seed: u64,
+        settings: Settings,
+        schedule: Vec<Entry>,
+        core_seeds: impl Fn(NodeId) -> u64,
+    ) -> Result<Self, Failure> {
         settings.check()?;
+        schedule::check(&schedule, settings.nodes)?;
         let mut sim = Self {
             max_events: MAX_EVENTS,
             max_trace_events: MAX_TRACE_EVENTS,
@@ -174,11 +200,13 @@ impl Sim {
             planted: None,
             checker: Checker::new((1..=settings.nodes).map(NodeId).collect()),
             checked_at_end: Vec::new(),
+            schedule,
             settings,
         };
         let begin = trace::Event::Begin {
             seed,
             settings: Box::new(sim.settings.clone()),
+            schedule: sim.schedule.clone(),
         };
         sim.write(begin);
         let ids = (1..=sim.settings.nodes).map(NodeId);
@@ -237,6 +265,12 @@ impl Sim {
     #[must_use]
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// The faults that are planned.
+    #[must_use]
+    pub fn schedule(&self) -> &[Entry] {
+        &self.schedule
     }
 
     /// What the checks saw of a node last.

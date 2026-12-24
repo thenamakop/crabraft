@@ -23,8 +23,12 @@ pub fn lines(violation: &Violation, time: u64, start: u64, sim: &Sim) -> Vec<Str
     lines.push(format!("expected: {}", violation.expected));
     lines.push(format!("found: {}", violation.found));
     lines.push(format!("settings: {:?}", sim.settings()));
-    // Schedules come with the faults.
-    lines.push("schedule: no entries".to_owned());
+    if sim.schedule().is_empty() {
+        lines.push("schedule: no entries".to_owned());
+    } else {
+        lines.push("schedule:".to_owned());
+        lines.extend(sim.schedule().iter().map(|entry| format!("  {entry:?}")));
+    }
     let other = violation
         .recorded
         .map(|origin| origin.node)

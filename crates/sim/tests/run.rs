@@ -2,17 +2,22 @@
 
 use crabraft_core::{Body, Message};
 use crabraft_sim::settings::{Settings, TICK};
-use crabraft_sim::{Sent, Sim, run};
+use crabraft_sim::{Failure, Outcome, Sent, Sim};
+
+/// The run of a seed without its faults.
+fn calm(seed: u64) -> Result<Outcome, Failure> {
+    Sim::new(seed, Settings::draw(seed))?.play()
+}
 
 #[test]
 fn a_seed_elects_a_leader() {
-    assert!(run(1).unwrap().leader_elected);
+    assert!(calm(1).unwrap().leader_elected);
 }
 
 #[test]
 fn the_seeds_0_to_99_each_elect_a_leader() {
     let without: Vec<(u64, String)> = (0..100)
-        .filter_map(|seed| match run(seed) {
+        .filter_map(|seed| match calm(seed) {
             Ok(outcome) if outcome.leader_elected => None,
             other => Some((seed, format!("{other:?}"))),
         })
