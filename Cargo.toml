@@ -23,3 +23,8 @@ pedantic = { level = "warn", priority = -1 }
 # Line tables keep backtraces readable while keeping target/ small. `test` inherits `dev`.
 [profile.dev]
 debug = "line-tables-only"
+# The tests run many random clusters. Overflow checks and debug assertions stay on.
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
