@@ -11,8 +11,8 @@ use crate::rng::core_seed;
 use crate::settings::{Refused, Settings, TICK};
 use crate::trace::{self, StartResult, Summary, Trace, Way};
 
-/// Reaching this number of events fails a run.
-pub const MAX_EVENTS: u64 = 1_000_000;
+/// Reaching this number of events fails a run. Ten times the most that was seen in one run.
+pub const MAX_EVENTS: u64 = 77_970;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Failure {

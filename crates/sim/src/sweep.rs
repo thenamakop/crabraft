@@ -6,8 +6,9 @@ use std::sync::Once;
 
 use crate::{Failure, Outcome, Sim, run_into, trace_file};
 
-/// The number of seeds of the sweep. Provisional until it is measured on both systems.
-pub const N: u64 = 1000;
+/// The number of seeds of the sweep: about 30 seconds in the dev profile on the machine where it
+/// was measured. Provisional until it is measured on both systems of CI.
+pub const N: u64 = 26_800;
 /// The sweep is split into this many tests, so that they use several cores.
 pub const PARTS: u64 = 4;
 /// So many failing seeds are printed in full.
