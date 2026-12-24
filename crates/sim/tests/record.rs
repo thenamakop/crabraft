@@ -2,7 +2,7 @@
 //! never reaches.
 
 use crabraft_core::{
-    AppendOutcome, Body, Entry, LogIndex, Message, NodeId, Payload, Role, Round, Term,
+    AppendOutcome, Body, Entry, LogIndex, Message, NodeId, Payload, Role, Round, SnapshotMeta, Term,
 };
 use crabraft_sim::Sim;
 use crabraft_sim::checks::{Checked, Checker, Property, Row, Violation};
@@ -264,6 +264,21 @@ fn c1_compares_each_message_with_what_is_synced() {
     for checked in bad {
         assert_eq!(broken(checked), C1);
     }
+}
+
+/// Raft design 15.3: only an index inside the snapshot that is on disk counts as stored.
+#[test]
+fn a_snapshot_that_is_only_in_memory_is_not_stored() {
+    let snapshot = SnapshotMeta {
+        index: LogIndex(10),
+        term: Term(1),
+    };
+    let mut view = follower(1, 3, Some(2));
+    view.snapshot = snapshot;
+    assert_eq!(broken(sends(view.clone(), accepted(10))), C1);
+    view.durable.snapshot = snapshot;
+    let checked = sends(view, accepted(10));
+    assert!(checked.is_ok(), "{checked:?}");
 }
 
 #[test]

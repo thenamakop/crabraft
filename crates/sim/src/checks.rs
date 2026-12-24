@@ -415,15 +415,14 @@ fn term_at(snapshot: SnapshotMeta, entries: &[Entry], index: LogIndex) -> Option
 }
 
 /// Whether the disk has the term that the log has at every index up to `last`. An index
-/// inside a snapshot counts as stored.
+/// inside the snapshot on disk counts as stored.
 fn synced_to(view: &View, last: LogIndex) -> bool {
     let durable = &view.durable;
     (durable.snapshot.index.0 + 1..=last.0)
         .map(LogIndex)
         .all(|index| {
             let here = term_at(view.snapshot, &view.entries, index);
-            index <= view.snapshot.index
-                || (here.is_some() && here == term_at(durable.snapshot, &durable.entries, index))
+            here.is_some() && here == term_at(durable.snapshot, &durable.entries, index)
         })
 }
 
