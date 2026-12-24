@@ -30,6 +30,16 @@ name = "crabraft-maelstrom"
 version = "0.1.0"
 
 [[package]]
+name = "crabraft-node"
+version = "0.1.0"
+dependencies = [
+ "crabraft-core",
+ "crabraft-kv",
+ "crabraft-storage",
+ "thiserror",
+]
+
+[[package]]
 name = "crabraft-server"
 version = "0.1.0"
 

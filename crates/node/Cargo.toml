@@ -1,0 +1,18 @@
+[package]
+name = "crabraft-node"
+description = "The order of work around the Raft core: write, sync, send, apply, answer, advance."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+crabraft-core = { path = "../core" }
+crabraft-kv = { path = "../kv" }
+crabraft-storage = { path = "../storage" }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true
