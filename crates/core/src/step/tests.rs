@@ -208,6 +208,17 @@ fn row_5_a_leader_takes_a_higher_term_and_follows() {
     assert_eq!(status.peers, vec![]);
 }
 
+/// The leader of the old term is forgotten, so it is no reason to refuse the vote.
+#[test]
+fn row_5_then_the_message_is_handled_in_the_new_term() {
+    let mut node = follower(1, &[]);
+    node.step(msg(2, 1, heartbeat())).unwrap();
+    sent(&mut node);
+    node.step(msg(3, 2, request_vote(0, 0))).unwrap();
+    assert_eq!(node.status().vote, Some(NodeId(3)));
+    assert_eq!(reply(&mut node), (3, 2, granted()));
+}
+
 #[test]
 fn row_5_messages_of_the_old_term_are_discarded() {
     let mut node = node(3, Restored::default());
@@ -453,6 +464,12 @@ fn an_index_above_the_limit() {
     malformed_at_follower(accepted(ABOVE, 1));
     malformed_at_follower(rejected(0, ABOVE, 1));
     malformed_at_follower(rejected(ABOVE, 1, 1));
+}
+
+#[test]
+fn an_entry_index_above_the_limit() {
+    let limit = 1 << 62;
+    malformed_at_follower(append(limit, 1, vec![entry(limit + 1, 1)], 0, 1));
 }
 
 #[test]

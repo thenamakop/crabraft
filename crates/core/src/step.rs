@@ -53,6 +53,7 @@ fn bad_entries(prev_index: LogIndex, prev_term: Term, sender: Term, entries: &[E
             }
         };
         let bad = entry.index.0 != index
+            || too_high(index)
             || entry.term.0 == 0
             || entry.term < term
             || entry.term > sender
