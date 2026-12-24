@@ -1,10 +1,11 @@
 //! Many seeds, and what a failing one prints (Sim 13.1, 14.1, 14.2).
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Once;
 
-use crate::{Failure, Outcome, Sim, run_into, trace_file};
+use crate::{Failure, Outcome, Sim, report, run_into, trace_file};
 
 /// The number of seeds of the sweep: about 30 seconds in the dev profile on the machine where it
 /// was measured. Provisional until it is measured on both systems of CI.
@@ -44,6 +45,8 @@ pub struct Report {
     pub runs: u64,
     pub with_leader: u64,
     pub failures: Vec<(u64, Failure)>,
+    /// The full report of a failing seed that broke a property.
+    pub reports: BTreeMap<u64, Vec<String>>,
     /// Set for a replay.
     pub replay: Option<Env>,
     /// The file of the readable trace of a replay.
@@ -68,7 +71,10 @@ impl Report {
         let mut lines = Vec::new();
         for (seed, failure) in self.failures.iter().take(SHOWN) {
             lines.push(format!("seed {seed}: {failure}"));
-            lines.extend(replay_lines(*seed));
+            match self.reports.get(seed) {
+                Some(report) => lines.extend_from_slice(report),
+                None => lines.extend(replay_lines(*seed)),
+            }
         }
         if let Some(more) = self.failures.len().checked_sub(SHOWN + 1) {
             lines.push(format!("and {} more failing seeds", more + 1));
@@ -96,7 +102,7 @@ impl Report {
 }
 
 /// The line that repeats a seed, for a POSIX shell and for `PowerShell`.
-fn replay_lines(seed: u64) -> [String; 2] {
+pub(crate) fn replay_lines(seed: u64) -> [String; 2] {
     let command = format!(
         "cargo nextest run -p crabraft-sim --locked -E 'test(=sweep_{})'",
         seed % PARTS
@@ -170,7 +176,21 @@ pub fn sweep_with(
         report.runs += 1;
         match result {
             Ok(outcome) => report.with_leader += u64::from(outcome.leader_elected),
-            Err(failure) => report.failures.push((seed, failure)),
+            Err(failure) => {
+                // Only for the seeds that are printed: each report writes a file.
+                if let Failure::Violation {
+                    violation,
+                    time,
+                    start,
+                } = &failure
+                    && let Some(sim) = &sim
+                    && report.failures.len() < SHOWN
+                {
+                    let lines = report::lines(violation, *time, *start, sim);
+                    report.reports.insert(seed, lines);
+                }
+                report.failures.push((seed, failure));
+            }
         }
         if let (Some(_), Some(sim)) = (env.seed, &sim) {
             let name = format!("seed-{seed}.txt");

@@ -1,5 +1,7 @@
 //! What a failing sweep prints, and the replay of one seed.
 
+use crabraft_core::NodeId;
+use crabraft_sim::checks::{Property, Row, Violation};
 use crabraft_sim::settings::{Settings, TICK};
 use crabraft_sim::sweep::{Env, Report, sweep_with};
 use crabraft_sim::{Failure, Outcome, Plant, Sim, run_into, trace_file};
@@ -160,4 +162,29 @@ fn a_replay_writes_the_trace_and_names_it() {
     let events = slot.unwrap().trace().events().len();
     assert_eq!(written.lines().count(), events);
     assert!(written.lines().next().unwrap().contains("Begin"));
+}
+
+#[test]
+fn a_broken_property_in_the_sweep_prints_its_report() {
+    let report = sweep_with(1, 4, &SWEEP, |seed, slot| {
+        *slot = Some(Sim::new(seed, Settings::script(3))?);
+        Err(Failure::Violation {
+            violation: Box::new(Violation {
+                property: Property::C1,
+                row: Row::Send,
+                node: NodeId(2),
+                event: 3,
+                expected: "a synced vote".to_owned(),
+                found: "none".to_owned(),
+                recorded: None,
+            }),
+            time: 0,
+            start: 1,
+        })
+    });
+    let text = text(&report);
+    assert!(text.contains("C1 is broken"), "{text}");
+    assert!(text.contains("step Send"), "{text}");
+    assert!(text.contains("full trace: "), "{text}");
+    assert_both_replay_lines(&text);
 }

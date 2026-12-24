@@ -4,8 +4,15 @@
 use crabraft_core::{
     AppendOutcome, Body, Entry, LogIndex, Message, NodeId, Payload, Role, Round, Term,
 };
-use crabraft_sim::checks::{Checked, Checker, Property};
+use crabraft_sim::Sim;
+use crabraft_sim::checks::{Checked, Checker, Property, Row, Violation};
+use crabraft_sim::record::Origin;
+use crabraft_sim::report;
+use crabraft_sim::rng::entry_stream;
+use crabraft_sim::settings::{Settings, TICK};
+use crabraft_sim::trace::Event;
 use crabraft_sim::view::View;
+use crabraft_storage::replay;
 
 use Property::{
     C1, C4, ElectedByAMajority, ElectionSafety, LogMatching, OneVotePerTerm, StoredState,
@@ -353,4 +360,134 @@ fn the_end_check_finds_what_no_step_showed() {
     // No step compares logs yet.
     checker.fed(other, 11).unwrap();
     assert_eq!(broken(checker.at_end(12)), LogMatching);
+}
+
+const NODES: [NodeId; 3] = [NodeId(1), NodeId(2), NodeId(3)];
+
+/// Three calm nodes with a leader.
+fn elected(seed: u64) -> (Sim, NodeId, Term) {
+    let mut sim = Sim::new(seed, Settings::script(3)).unwrap();
+    let done = sim.run_until(100 * TICK, |sim| sim.leader().is_some());
+    assert_eq!(done, Ok(true));
+    let leader = sim.leader().unwrap();
+    let term = sim.status(leader).unwrap().term;
+    (sim, leader, term)
+}
+
+#[test]
+fn the_record_sees_the_election_of_a_run() {
+    let (sim, leader, term) = elected(0);
+    assert_eq!(sim.record().leader(term), Some(leader));
+    let votes = NODES
+        .iter()
+        .filter(|&&voter| sim.record().vote(voter, term) == Some(leader))
+        .count();
+    assert!(votes >= 2, "{votes}");
+    assert_eq!(sim.view(leader).unwrap().status.role, Role::Leader);
+}
+
+#[test]
+fn durable_is_what_a_power_failure_leaves() {
+    let mut sim = Sim::new(3, Settings::script(3)).unwrap();
+    for quarter in 1..=160 {
+        sim.run_until(quarter * TICK / 4, |_| false).unwrap();
+        for node in NODES {
+            let mut disk = sim.disk(node).unwrap().clone();
+            disk.power_failure(false);
+            assert_eq!(replay(disk.records()), sim.view(node).unwrap().durable);
+        }
+    }
+    let leader = sim.leader().unwrap();
+    assert_ne!(sim.view(leader).unwrap().durable.entries.len(), 0);
+}
+
+#[test]
+fn a_restarted_voter_is_checked_and_passes() {
+    let (mut sim, leader, term) = elected(0);
+    let voter = NODES
+        .into_iter()
+        .find(|&node| node != leader && sim.record().vote(node, term) == Some(leader))
+        .unwrap();
+    sim.take_down(voter);
+    sim.run_until(sim.now() + 2 * TICK, |_| false).unwrap();
+    let ran = sim.start_again(voter, entry_stream(0, 0).0);
+    let start_row = [
+        Property::ElectionSafety,
+        Property::C4,
+        Property::StoredState,
+    ];
+    assert_eq!(ran, Ok(start_row.to_vec()));
+    assert_eq!(sim.record().vote(voter, term), Some(leader));
+    assert_eq!(sim.view(voter).unwrap().status.vote, Some(leader));
+    sim.run_until(sim.now() + 20 * TICK, |_| false).unwrap();
+}
+
+#[test]
+fn after_a_restart_the_first_tick_comes_one_period_later() {
+    let node = NodeId(1);
+    let mut sim = Sim::new(0, Settings::script(1)).unwrap();
+    sim.run_until(20 * TICK + 10, |_| false).unwrap();
+    sim.take_down(node);
+    sim.run_until(sim.now() + 5 * TICK + 10, |_| false).unwrap();
+    let (restart, before) = (sim.now(), sim.trace().events().len());
+    sim.start_again(node, entry_stream(0, 0).0).unwrap();
+    sim.run_until(restart + 3 * TICK, |_| false).unwrap();
+    let tick = sim.trace().events()[before..]
+        .iter()
+        .find(|traced| matches!(traced.event, Event::Feed { input: None, .. }));
+    assert_eq!(tick.unwrap().time, restart + TICK);
+}
+
+#[test]
+fn a_node_that_is_up_cannot_be_started_again() {
+    let (mut sim, leader, _) = elected(0);
+    assert!(sim.start_again(leader, 1).is_err());
+    assert!(sim.status(leader).is_some());
+}
+
+#[test]
+fn the_report_has_its_seven_parts_in_order() {
+    let (sim, ..) = elected(2);
+    let violation = Violation {
+        property: Property::ElectionSafety,
+        row: Row::Feed,
+        node: NodeId(2),
+        event: 7,
+        expected: "node 1 as the leader of term 3".to_owned(),
+        found: "node 2 leads term 3".to_owned(),
+        recorded: Some(Origin {
+            node: NodeId(1),
+            event: 4,
+        }),
+    };
+    let text = report::lines(&violation, 5000, 2, &sim).join("\n");
+    let parts = [
+        "Election Safety is broken",
+        "CRAB_SEED=2 cargo nextest run",
+        "$env:CRAB_SEED=2; cargo",
+        "event 7, time 5000, node 2, start 2, step Feed",
+        "expected: node 1 as the leader of term 3",
+        "found: node 2 leads term 3",
+        "settings: Settings {",
+        "schedule: no entries",
+        "last events of node 2:",
+        "last events of node 1:",
+        "full trace: ",
+    ];
+    let mut from = 0;
+    for part in parts {
+        let at = text[from..].find(part);
+        from += at.unwrap_or_else(|| panic!("`{part}` is missing or too early in:\n{text}"));
+    }
+    let after = |title: &str| text.split(title).nth(1).unwrap().lines().skip(1);
+    let events: Vec<&str> = after("last events of node 2:")
+        .take_while(|line| line.starts_with("  "))
+        .collect();
+    assert!((1..=30).contains(&events.len()), "{events:?}");
+    let other = ["Start { node: NodeId(1)", "node: NodeId(3)"];
+    assert!(
+        events
+            .iter()
+            .all(|line| other.iter().all(|o| !line.contains(o)))
+    );
 }

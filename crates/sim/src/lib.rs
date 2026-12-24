@@ -3,6 +3,7 @@
 pub mod checks;
 pub mod network;
 pub mod record;
+pub mod report;
 pub mod rng;
 pub mod settings;
 mod sim;

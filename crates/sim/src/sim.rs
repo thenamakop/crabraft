@@ -5,12 +5,16 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crabraft_core::{Config, ENTRY_OVERHEAD, MAX_COMMAND_BYTES, Message, NodeId, Role, Status};
 use crabraft_node::{Answer, Ended, Exit, Input, Node, RequestId, Step, create};
+use crabraft_storage::{MemLog, replay};
 
 use crate::Outcome;
+use crate::checks::{Checked, Checker, Property, Violation};
 use crate::network::{Internal, Network};
+use crate::record::Record;
 use crate::rng::core_seed;
 use crate::settings::{Refused, Settings, TICK};
 use crate::trace::{self, StartResult, Summary, Trace, Way};
+use crate::view::View;
 
 /// Reaching this number of events fails a run. Ten times the most that was seen in one run.
 pub const MAX_EVENTS: u64 = 77_970;
@@ -29,6 +33,14 @@ pub enum Failure {
     Start { node: u64, error: String },
     #[error("panic: {0}")]
     Panic(String),
+    /// A check found a broken property.
+    #[error("{violation}")]
+    Violation {
+        violation: Box<Violation>,
+        time: u64,
+        /// The start of the node.
+        start: u64,
+    },
 }
 
 /// A failure that a test puts into a run, to see that it is reported.
@@ -65,6 +77,8 @@ enum Event {
 struct Slot {
     /// `None` while the node is down.
     node: Option<Box<Node>>,
+    /// The disk of a node that is down.
+    log: Option<MemLog>,
     /// A sync is running: messages and a due tick wait.
     busy: bool,
     /// Grows with every start. Events of an earlier start are ignored.
@@ -95,6 +109,7 @@ type Filter = Box<dyn Fn(&Message) -> bool>;
 /// A cluster in virtual time.
 pub struct Sim {
     pub max_events: u64,
+    seed: u64,
     settings: Settings,
     now: u64,
     handled: u64,
@@ -107,6 +122,7 @@ pub struct Sim {
     sent: Vec<Sent>,
     trace: Trace,
     planted: Option<(u64, Plant)>,
+    checker: Checker,
 }
 
 impl Sim {
@@ -130,6 +146,7 @@ impl Sim {
         settings.check()?;
         let mut sim = Self {
             max_events: MAX_EVENTS,
+            seed,
             now: 0,
             handled: 0,
             next_number: 0,
@@ -140,44 +157,25 @@ impl Sim {
             sent: Vec::new(),
             trace: Trace::default(),
             planted: None,
+            checker: Checker::new((1..=settings.nodes).map(NodeId).collect()),
             settings,
         };
         let begin = trace::Event::Begin {
             seed,
             settings: Box::new(sim.settings.clone()),
         };
-        sim.record(begin);
-        let members: Vec<NodeId> = (1..=sim.settings.nodes).map(NodeId).collect();
-        for (&id, &first_tick) in members.iter().zip(&sim.settings.first_ticks.clone()) {
-            // The switch and the batch limits have no effect yet.
-            let config = Config {
-                id,
-                members: members.clone(),
-                election_ticks: sim.settings.election_ticks,
-                heartbeat_ticks: sim.settings.heartbeat_ticks,
-                stability_checks: false,
-                max_batch_bytes: MAX_COMMAND_BYTES + ENTRY_OVERHEAD,
-                max_batch_entries: 1024,
-            };
-            let node =
-                Node::start(create(), config, core_seeds(id)).map_err(|failed| Failure::Start {
-                    node: id.0,
-                    error: failed.error.to_string(),
-                })?;
-            let result = StartResult::Started(summary(&node));
-            sim.record(trace::Event::Start {
-                node: id,
-                start: 1,
-                result,
-            });
+        sim.write(begin);
+        let ids = (1..=sim.settings.nodes).map(NodeId);
+        for (id, first_tick) in ids.zip(sim.settings.first_ticks.clone()) {
             let slot = Slot {
-                node: Some(Box::new(node)),
+                node: None,
+                log: Some(create()),
                 busy: false,
-                start: 1,
+                start: 0,
                 inbox: VecDeque::new(),
             };
             sim.nodes.insert(id, slot);
-            sim.push(first_tick, Event::Tick { node: id, start: 1 });
+            sim.start_node(id, core_seeds(id), first_tick)?;
         }
         Ok(sim)
     }
@@ -215,6 +213,48 @@ impl Sim {
         &self.trace
     }
 
+    #[must_use]
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    #[must_use]
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// What the checks saw of a node last.
+    #[must_use]
+    pub fn view(&self, node: NodeId) -> Option<&View> {
+        self.checker.view(node)
+    }
+
+    /// The record of the run.
+    #[must_use]
+    pub fn record(&self) -> &Record {
+        self.checker.record()
+    }
+
+    /// The disk of a node, also while the node is down.
+    #[must_use]
+    pub fn disk(&self, node: NodeId) -> Option<&MemLog> {
+        let slot = self.nodes.get(&node)?;
+        slot.log
+            .as_ref()
+            .or_else(|| Some(slot.node.as_ref()?.disk()))
+    }
+
+    /// Starts a node that is down, with this seed for its core. Its first tick comes one
+    /// period later. Says which checks ran at the start.
+    ///
+    /// # Errors
+    /// The node is not down, does not start, or a check fails.
+    pub fn start_again(&mut self, node: NodeId, core_seed: u64) -> Result<Vec<Property>, Failure> {
+        let ran = self.start_node(node, core_seed, TICK)?;
+        self.work(node)?;
+        Ok(ran)
+    }
+
     /// Makes the run fail while it handles its event number `at`, counted from 1.
     pub fn plant(&mut self, at: u64, plant: Plant) {
         self.planted = Some((at, plant));
@@ -230,6 +270,7 @@ impl Sim {
             self.run_until(end, |sim| sim.leader().is_some())
                 .and_then(|leader_elected| {
                     self.run_until(end, |_| false)?;
+                    self.check_all()?;
                     Ok(Outcome { leader_elected })
                 });
         self.finish(outcome.is_ok());
@@ -239,10 +280,10 @@ impl Sim {
     /// Writes the last event of the run.
     fn finish(&mut self, passed: bool) {
         let events = self.trace.events().len() as u64;
-        self.record(trace::Event::End { passed, events });
+        self.write(trace::Event::End { passed, events });
     }
 
-    fn record(&mut self, event: trace::Event) {
+    fn write(&mut self, event: trace::Event) {
         self.trace.push(self.now, event);
     }
 
@@ -254,10 +295,80 @@ impl Sim {
 
     /// Ends a node between two steps.
     pub fn take_down(&mut self, node: NodeId) {
-        if let Some(slot) = self.nodes.get_mut(&node) {
-            (slot.node, slot.busy) = (None, false);
+        if let Some(slot) = self.nodes.get_mut(&node)
+            && let Some(running) = slot.node.take()
+        {
+            slot.log = Some(running.into_log());
+            slot.busy = false;
             slot.inbox.clear();
         }
+    }
+
+    /// Starts the node whose disk lies in its slot. Its first tick comes `delay` units later.
+    fn start_node(
+        &mut self,
+        id: NodeId,
+        core_seed: u64,
+        delay: u64,
+    ) -> Result<Vec<Property>, Failure> {
+        let refused = |error: String| Failure::Start { node: id.0, error };
+        // The switch and the batch limits have no effect yet.
+        let config = Config {
+            id,
+            members: (1..=self.settings.nodes).map(NodeId).collect(),
+            election_ticks: self.settings.election_ticks,
+            heartbeat_ticks: self.settings.heartbeat_ticks,
+            stability_checks: false,
+            max_batch_bytes: MAX_COMMAND_BYTES + ENTRY_OVERHEAD,
+            max_batch_entries: 1024,
+        };
+        let slot = self
+            .nodes
+            .get_mut(&id)
+            .ok_or_else(|| refused("there is no such node".to_owned()))?;
+        let log = slot
+            .log
+            .take()
+            .ok_or_else(|| refused("it is not down".to_owned()))?;
+        let node = match Node::start(log, config, core_seed) {
+            Ok(node) => node,
+            Err(failed) => {
+                slot.log = Some(failed.log);
+                return Err(refused(failed.error.to_string()));
+            }
+        };
+        let result = StartResult::Started(summary(&node));
+        // The start has synced the whole disk.
+        let view = View::of(&node, replay(node.disk().synced()));
+        slot.start += 1;
+        slot.node = Some(Box::new(node));
+        let start = slot.start;
+        let event = self.trace.events().len() as u64;
+        self.write(trace::Event::Start {
+            node: id,
+            start,
+            result,
+        });
+        let checked = self.checker.started(view, event);
+        let ran = self.judged(checked, start)?;
+        self.push(self.now + delay, Event::Tick { node: id, start });
+        Ok(ran)
+    }
+
+    /// A broken property ends the run.
+    fn judged(&self, checked: Checked, start: u64) -> Result<Vec<Property>, Failure> {
+        checked.map_err(|violation| Failure::Violation {
+            violation,
+            time: self.now,
+            start,
+        })
+    }
+
+    /// Everything once more against the record, at the end of a run.
+    fn check_all(&self) -> Result<(), Failure> {
+        let event = self.trace.events().len() as u64;
+        // The row of the end has no start of a node.
+        self.judged(self.checker.at_end(event), 0).map(drop)
     }
 
     /// Handles events up to the time `deadline`, until `done` holds. Says whether it did.
@@ -328,7 +439,7 @@ impl Sim {
                     slot.inbox.push_back(input);
                     Some(())
                 });
-                self.record(trace::Event::Arrive {
+                self.write(trace::Event::Arrive {
                     number,
                     copy: false,
                     queued: queued.is_some(),
@@ -373,11 +484,18 @@ impl Sim {
             let start = slot.start;
             let input = fed_input.then(|| slot.inbox.pop_front()).flatten();
             let node = slot.node.as_deref().expect("it was just stepped");
-            if let Some(event) = step_event(node, id, start, &step, input) {
-                self.record(event);
+            let event = step_event(node, id, start, &step, input);
+            // Only a sync changes what is durable.
+            let durable = match (&step, self.checker.view(id)) {
+                (Step::Store, _) | (_, None) => replay(node.disk().synced()),
+                (_, Some(before)) => before.durable.clone(),
+            };
+            let view = View::of(node, durable);
+            if let Some(event) = event {
+                self.write(event);
             }
             for (request, answer) in outbox.answers {
-                self.record(trace::Event::Answer {
+                self.write(trace::Event::Answer {
                     node: id,
                     // Before sessions there is no client.
                     client: 0,
@@ -385,7 +503,22 @@ impl Sim {
                     answer,
                 });
             }
+            let number = (self.trace.events().len() as u64).saturating_sub(1);
+            let checked = match step {
+                Step::Feed(_) => self.checker.fed(view, number),
+                Step::Store => self.checker.stored(view, number),
+                Step::Advance => self.checker.advanced(view, number),
+                _ => {
+                    self.checker.observed(view);
+                    Ok(Vec::new())
+                }
+            };
+            self.judged(checked, start)?;
             for message in outbox.messages {
+                // Before it enters the network.
+                let number = self.trace.events().len() as u64;
+                let checked = self.checker.before_send(&message, number);
+                self.judged(checked, start)?;
                 self.send(message)?;
             }
             match step {
@@ -411,7 +544,7 @@ impl Sim {
             self.push(fate.arrival, Event::Arrive(number, message.clone()));
             Some(fate.arrival)
         };
-        self.record(trace::Event::Send {
+        self.write(trace::Event::Send {
             number,
             message: message.clone(),
             way: if arrival.is_some() {
