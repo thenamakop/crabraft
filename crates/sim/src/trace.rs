@@ -2,6 +2,7 @@
 //! all of them in order (Sim 10, D2). Each list of numbers for a `u8` is in this file, and a
 //! number is never used again for something else.
 
+use std::fmt::Write as _;
 use std::hash::Hasher as _;
 
 use crabraft_core::{
@@ -523,6 +524,17 @@ impl Trace {
     #[must_use]
     pub fn hash(&self) -> u64 {
         self.hasher.finish()
+    }
+
+    /// One line for each event, for people. It is not part of the hash.
+    #[must_use]
+    pub fn text(&self) -> String {
+        let mut text = String::new();
+        for t in &self.events {
+            // Writing to a `String` can't fail.
+            let _ = writeln!(text, "{} {} {:?}", t.number, t.time, t.event);
+        }
+        text
     }
 }
 

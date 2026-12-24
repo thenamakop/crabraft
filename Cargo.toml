@@ -29,3 +29,7 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# A test run with `--release` must find the same overflows.
+[profile.release]
+overflow-checks = true

@@ -3,9 +3,9 @@
 fail-fast = false
 retries = 0
 
-# Shows the counts of what the property test reached.
+# Shows the counts of what the property test and the sweep reached.
 [[profile.default.overrides]]
-filter = 'binary(random_messages)'
+filter = 'binary(random_messages) | binary(sweep)'
 success-output = "immediate"
 
 [profile.ci]

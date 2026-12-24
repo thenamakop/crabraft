@@ -27,6 +27,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo nextest run --workspace --locked --profile ci
+      - name: Overflow checks also in an optimized build
+        run: cargo nextest run -p crabraft-sim --release --locked -E 'test(=a_run_that_overflows_panics)'
       - run: cargo test --workspace --doc --locked
       - run: cargo deny check
       - name: Core builds without std

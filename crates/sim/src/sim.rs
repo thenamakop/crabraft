@@ -26,6 +26,16 @@ pub enum Failure {
     Ended { node: u64, reason: Ended },
     #[error("node {node} did not start: {error}")]
     Start { node: u64, error: String },
+    #[error("panic: {0}")]
+    Panic(String),
+}
+
+/// A failure that a test puts into a run, to see that it is reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plant {
+    Panic,
+    /// One is added to the largest `u64`.
+    Overflow,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,6 +105,7 @@ pub struct Sim {
     drops: Vec<Filter>,
     sent: Vec<Sent>,
     trace: Trace,
+    planted: Option<(u64, Plant)>,
 }
 
 impl Sim {
@@ -127,6 +138,7 @@ impl Sim {
             drops: Vec::new(),
             sent: Vec::new(),
             trace: Trace::default(),
+            planted: None,
             settings,
         };
         let begin = trace::Event::Begin {
@@ -202,6 +214,11 @@ impl Sim {
         &self.trace
     }
 
+    /// Makes the run fail while it handles its event number `at`, counted from 1.
+    pub fn plant(&mut self, at: u64, plant: Plant) {
+        self.planted = Some((at, plant));
+    }
+
     /// Writes the last event of the run.
     pub fn finish(&mut self, passed: bool) {
         let events = self.trace.events().len() as u64;
@@ -246,12 +263,25 @@ impl Sim {
             if self.handled >= self.max_events {
                 return Err(Failure::MaxEvents(self.max_events));
             }
+            self.go_off();
             self.handle(event)?;
             if done(self) {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// Fails on purpose, if a test has asked for it at this event.
+    fn go_off(&self) {
+        match self.planted {
+            Some((at, Plant::Panic)) if at == self.handled => panic!("planted panic"),
+            Some((at, Plant::Overflow)) if at == self.handled => {
+                // The build must check this, whatever it optimizes.
+                std::hint::black_box(std::hint::black_box(u64::MAX) + 1);
+            }
+            _ => {}
+        }
     }
 
     fn push(&mut self, at: u64, event: Event) {
