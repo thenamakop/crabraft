@@ -318,6 +318,7 @@ fn a_second_leader_stops_the_node_and_the_queued_reply_stays() {
     let mut sink = Sink::default();
     node.enqueue(Input::Message(heartbeat_to_2(1, 1))); // Queues a reply in the core.
     node.enqueue(Input::Message(heartbeat_to_2(3, 1)));
+    node.enqueue(misaddressed()); // Still waits, and is never fed.
     let reason = StopReason::TwoLeaders {
         term: Term(1),
         leader: NodeId(1),
