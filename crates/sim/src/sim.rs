@@ -123,6 +123,7 @@ pub struct Sim {
     trace: Trace,
     planted: Option<(u64, Plant)>,
     checker: Checker,
+    checked_at_end: Vec<Property>,
 }
 
 impl Sim {
@@ -158,6 +159,7 @@ impl Sim {
             trace: Trace::default(),
             planted: None,
             checker: Checker::new((1..=settings.nodes).map(NodeId).collect()),
+            checked_at_end: Vec::new(),
             settings,
         };
         let begin = trace::Event::Begin {
@@ -253,6 +255,12 @@ impl Sim {
         let ran = self.start_node(node, core_seed, TICK)?;
         self.work(node)?;
         Ok(ran)
+    }
+
+    /// The checks that ran at the end of the run.
+    #[must_use]
+    pub fn checked_at_end(&self) -> &[Property] {
+        &self.checked_at_end
     }
 
     /// Makes the run fail while it handles its event number `at`, counted from 1.
@@ -365,10 +373,11 @@ impl Sim {
     }
 
     /// Everything once more against the record, at the end of a run.
-    fn check_all(&self) -> Result<(), Failure> {
+    fn check_all(&mut self) -> Result<(), Failure> {
         let event = self.trace.events().len() as u64;
         // The row of the end has no start of a node.
-        self.judged(self.checker.at_end(event), 0).map(drop)
+        self.checked_at_end = self.judged(self.checker.at_end(event), 0)?;
+        Ok(())
     }
 
     /// Handles events up to the time `deadline`, until `done` holds. Says whether it did.

@@ -491,3 +491,16 @@ fn the_report_has_its_seven_parts_in_order() {
             .all(|line| other.iter().all(|o| !line.contains(o)))
     );
 }
+
+#[test]
+fn a_run_ends_with_the_full_check() {
+    let mut sim = Sim::new(0, Settings::script(3)).unwrap();
+    assert_eq!(sim.checked_at_end(), []);
+    sim.play().unwrap();
+    let all = [
+        Property::ElectionSafety,
+        Property::OneVotePerTerm,
+        Property::LogMatching,
+    ];
+    assert_eq!(sim.checked_at_end(), all);
+}
