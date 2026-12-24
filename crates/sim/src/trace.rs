@@ -112,6 +112,17 @@ pub enum Event {
         /// The number of events before this one.
         events: u64,
     },
+    EntryBegins {
+        entry: u64,
+        /// The node that the entry chose.
+        node: Option<NodeId>,
+    },
+    EntryEnds {
+        entry: u64,
+    },
+    FirstEffect {
+        entry: u64,
+    },
 }
 
 /// An event with its number and its virtual time.
@@ -470,6 +481,21 @@ fn put_answer(out: &mut Vec<u8>, answer: Answer) {
     }
 }
 
+/// The number of a message, its two ends and the message itself.
+fn put_sent(out: &mut Vec<u8>, number: u64, message: &Message) {
+    put_u64(out, number);
+    put_u64(out, message.from.0);
+    put_u64(out, message.to.0);
+    put_message(out, message);
+}
+
+fn put_arrival(out: &mut Vec<u8>, number: u64, copy: bool, queued: bool) {
+    put_u64(out, number);
+    put_u8(out, copy);
+    // 0 is queued, 1 is "the node is down".
+    put_u8(out, !queued);
+}
+
 fn put_fate(out: &mut Vec<u8>, way: Way, arrival: Option<u64>, copy_arrival: Option<u64>) {
     let way: u8 = match way {
         Way::Cut => 1,
@@ -495,6 +521,9 @@ fn kind_of(event: &Event) -> u8 {
         Event::Advance { .. } => 12,
         Event::Ended { .. } => 15,
         Event::End { .. } => 17,
+        Event::EntryBegins { .. } => 3,
+        Event::EntryEnds { .. } => 4,
+        Event::FirstEffect { .. } => 18,
     }
 }
 
@@ -553,22 +582,14 @@ pub fn encode(traced: &Traced, out: &mut Vec<u8>) {
             arrival,
             copy_arrival,
         } => {
-            put_u64(out, *number);
-            put_u64(out, message.from.0);
-            put_u64(out, message.to.0);
-            put_message(out, message);
+            put_sent(out, *number, message);
             put_fate(out, *way, *arrival, *copy_arrival);
         }
         Event::Arrive {
             number,
             copy,
             queued,
-        } => {
-            put_u64(out, *number);
-            put_u8(out, *copy);
-            // 0 is queued, 1 is "the node is down".
-            put_u8(out, !*queued);
-        }
+        } => put_arrival(out, *number, *copy, *queued),
         Event::Apply {
             node,
             index,
@@ -608,6 +629,11 @@ pub fn encode(traced: &Traced, out: &mut Vec<u8>) {
             put_u8(out, !*passed);
             put_u64(out, *events);
         }
+        Event::EntryBegins { entry, node } => {
+            put_u64(out, *entry);
+            put_option(out, node.map(|node| node.0));
+        }
+        Event::EntryEnds { entry } | Event::FirstEffect { entry } => put_u64(out, *entry),
     }
 }
 
@@ -897,6 +923,15 @@ mod tests {
         ]
         .concat();
         assert!(bytes.ends_with(&listed), "{bytes:?}");
+    }
+
+    #[test]
+    fn the_bytes_of_kinds_3_4_and_18() {
+        let begins = |node| Event::EntryBegins { entry: 6, node };
+        expect(begins(Some(NodeId(2))), 3, &[&n(6), &[1], &n(2)]);
+        expect(begins(None), 3, &[&n(6), &[0]]);
+        expect(Event::EntryEnds { entry: 6 }, 4, &[&n(6)]);
+        expect(Event::FirstEffect { entry: 6 }, 18, &[&n(6)]);
     }
 
     #[test]

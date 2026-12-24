@@ -82,6 +82,22 @@ pub enum Fault {
     },
 }
 
+impl Fault {
+    /// How long it is active. A crash isn't: it ends a process once.
+    #[must_use]
+    pub fn duration(&self) -> Option<u64> {
+        match self {
+            Self::Crash { .. } => None,
+            Self::Pause { duration, .. }
+            | Self::SlowDisk { duration, .. }
+            | Self::TickRate { duration, .. }
+            | Self::Partition { duration, .. }
+            | Self::Weather { duration, .. }
+            | Self::Hold { duration, .. } => Some(*duration),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     /// Given once by the generator. It chooses the stream for the details of the entry.

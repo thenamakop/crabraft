@@ -9,7 +9,8 @@ use crabraft_storage::{MemLog, replay};
 
 use crate::Outcome;
 use crate::checks::{Checked, Checker, Property, Violation};
-use crate::network::{Internal, Network};
+use crate::faults::{self, Faults};
+use crate::network::{Fate, Internal, Network};
 use crate::record::Record;
 use crate::rng::core_seed;
 use crate::schedule::{self, Entry, Invalid};
@@ -70,22 +71,40 @@ pub enum Plant {
 pub struct Sent {
     pub at: u64,
     pub message: Message,
-    /// `None` if the message was dropped.
+    /// `None` if the message was cut, lost or held.
     pub arrival: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Event {
-    /// The number of the message, and the message.
-    Arrive(u64, Message),
+    /// The number of the message, whether this is another copy, and the message.
+    Arrive(u64, bool, Message),
     Tick {
         node: NodeId,
         start: u64,
+        /// The entry whose tick period this tick was scheduled with.
+        rate: Option<u64>,
     },
     SyncOver {
         node: NodeId,
         start: u64,
     },
+    /// The entry at this place of the schedule begins.
+    EntryBegins(usize),
+    /// The entry with this number ends.
+    EntryEnds(u64),
+}
+
+/// A message, or a copy of one, that a hold keeps back.
+#[derive(Debug)]
+struct Held {
+    number: u64,
+    message: Message,
+    copy: bool,
+    /// Only holds of *all* keep it back. An extra copy waits for every hold of its link.
+    by_all: bool,
+    /// From the release to the arrival.
+    delay: u64,
 }
 
 #[derive(Debug)]
@@ -141,6 +160,9 @@ pub struct Sim {
     checker: Checker,
     checked_at_end: Vec<Property>,
     schedule: Vec<Entry>,
+    faults: Faults,
+    /// In the order in which they were held.
+    held: Vec<Held>,
 }
 
 impl Sim {
@@ -201,6 +223,8 @@ impl Sim {
             checker: Checker::new((1..=settings.nodes).map(NodeId).collect()),
             checked_at_end: Vec::new(),
             schedule,
+            faults: Faults::default(),
+            held: Vec::new(),
             settings,
         };
         let begin = trace::Event::Begin {
@@ -219,7 +243,10 @@ impl Sim {
                 inbox: VecDeque::new(),
             };
             sim.nodes.insert(id, slot);
-            sim.start_node(id, core_seeds(id), first_tick)?;
+            sim.start_node(id, core_seeds(id), (first_tick, None))?;
+        }
+        for place in 0..sim.schedule.len() {
+            sim.push(sim.schedule[place].at, Event::EntryBegins(place));
         }
         Ok(sim)
     }
@@ -300,7 +327,7 @@ impl Sim {
     /// # Errors
     /// The node is not down, does not start, or a check fails.
     pub fn start_again(&mut self, node: NodeId, core_seed: u64) -> Result<Vec<Property>, Failure> {
-        let ran = self.start_node(node, core_seed, TICK)?;
+        let ran = self.start_node(node, core_seed, self.period(node))?;
         self.work(node)?;
         Ok(ran)
     }
@@ -360,12 +387,13 @@ impl Sim {
         }
     }
 
-    /// Starts the node whose disk lies in its slot. Its first tick comes `delay` units later.
+    /// Starts the node whose disk lies in its slot. Its first tick comes `delay` units later,
+    /// scheduled with the period of the entry `rate`.
     fn start_node(
         &mut self,
         id: NodeId,
         core_seed: u64,
-        delay: u64,
+        (delay, rate): (u64, Option<u64>),
     ) -> Result<Vec<Property>, Failure> {
         let refused = |error: String| Failure::Start { node: id.0, error };
         // The switch and the batch limits have no effect yet.
@@ -407,8 +435,22 @@ impl Sim {
         });
         let checked = self.checker.started(view, event);
         let ran = self.judged(checked, start)?;
-        self.push(self.now + delay, Event::Tick { node: id, start });
+        let tick = Event::Tick {
+            node: id,
+            start,
+            rate,
+        };
+        self.push(self.now + delay, tick);
         Ok(ran)
+    }
+
+    /// The units to the next tick of a node, and the entry that chose them if they aren't
+    /// the normal ones.
+    fn period(&self, id: NodeId) -> (u64, Option<u64>) {
+        match self.faults.tick_period(id) {
+            Some((entry, period)) => (period, (period != TICK).then_some(entry)),
+            None => (TICK, None),
+        }
     }
 
     /// A broken property ends the run.
@@ -485,7 +527,7 @@ impl Sim {
 
     fn handle(&mut self, event: Event) -> Result<(), Failure> {
         match event {
-            Event::Arrive(number, message) => {
+            Event::Arrive(number, copy, message) => {
                 let id = message.to;
                 let slot = self.nodes.get_mut(&id);
                 // A node that is down loses the message. One that has restarted gets it.
@@ -498,17 +540,34 @@ impl Sim {
                 });
                 self.write(trace::Event::Arrive {
                     number,
-                    copy: false,
+                    copy,
                     queued: queued.is_some(),
                 });
+                if queued.is_some() {
+                    self.held_back(id);
+                }
                 self.work(id)
             }
-            Event::Tick { node: id, start } => {
+            Event::Tick {
+                node: id,
+                start,
+                rate,
+            } => {
                 let Some((node, _)) = self.up(id, Some(start)) else {
                     return Ok(());
                 };
                 node.tick();
-                self.push(self.now + TICK, Event::Tick { node: id, start });
+                if let Some(entry) = rate {
+                    self.mark(entry);
+                }
+                self.held_back(id);
+                let (delay, rate) = self.period(id);
+                let next = Event::Tick {
+                    node: id,
+                    start,
+                    rate,
+                };
+                self.push(self.now + delay, next);
                 self.work(id)
             }
             Event::SyncOver { node: id, start } => {
@@ -516,8 +575,66 @@ impl Sim {
                     return Ok(());
                 };
                 *busy = false;
+                self.held_back(id);
                 self.work(id)
             }
+            Event::EntryBegins(place) => {
+                self.entry_begins(place);
+                Ok(())
+            }
+            Event::EntryEnds(number) => self.entry_ends(number),
+        }
+    }
+
+    fn entry_begins(&mut self, place: usize) {
+        let entry = &self.schedule[place];
+        let (number, duration) = (entry.number, entry.fault.duration());
+        let (node, active) = faults::resolve(&entry.fault, self.leader());
+        self.write(trace::Event::EntryBegins {
+            entry: number,
+            node,
+        });
+        if let Some((active, duration)) = active.zip(duration) {
+            self.faults.begin(number, active);
+            self.push(self.now + duration, Event::EntryEnds(number));
+        }
+    }
+
+    fn entry_ends(&mut self, number: u64) -> Result<(), Failure> {
+        self.faults.end(number);
+        self.write(trace::Event::EntryEnds { entry: number });
+        self.release();
+        // A node whose pause has ended has waiting work. The others have nothing to do.
+        let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
+        ids.into_iter().try_for_each(|id| self.work(id))
+    }
+
+    /// Sends on what no hold keeps back any more, in the order in which it was held.
+    fn release(&mut self) {
+        for held in std::mem::take(&mut self.held) {
+            let link = (held.message.from, held.message.to);
+            let waits = self.faults.hold(link, true).is_some()
+                || (!held.by_all && self.faults.hold(link, false).is_some());
+            if waits {
+                self.held.push(held);
+            } else {
+                let arrive = Event::Arrive(held.number, held.copy, held.message);
+                self.push(self.now + held.delay, arrive);
+            }
+        }
+    }
+
+    /// Writes the first effect of an entry, once.
+    fn mark(&mut self, entry: u64) {
+        if self.faults.first_effect(entry) {
+            self.write(trace::Event::FirstEffect { entry });
+        }
+    }
+
+    /// Something has reached a node. If a pause holds it, it waits.
+    fn held_back(&mut self, id: NodeId) {
+        if let Some(entry) = self.faults.paused(id) {
+            self.mark(entry);
         }
     }
 
@@ -526,10 +643,11 @@ impl Sim {
         loop {
             let events = self.trace.events().len() as u64;
             let limit = self.max_trace_events;
+            let paused = self.faults.paused(id).is_some();
             let Some((node, busy)) = self.up(id, None) else {
                 return Ok(());
             };
-            if *busy {
+            if *busy || paused {
                 return Ok(());
             }
             if events >= limit {
@@ -585,8 +703,13 @@ impl Sim {
             }
             match step {
                 Step::Store => {
-                    let over = self.now + self.settings.sync_time;
-                    self.push(over, Event::SyncOver { node: id, start });
+                    let normal = self.settings.sync_time;
+                    let slow_disk = self.faults.sync_time(id);
+                    let time = slow_disk.map_or(normal, |(_, time)| time);
+                    if let Some((entry, _)) = slow_disk.filter(|&(_, time)| time != normal) {
+                        self.mark(entry);
+                    }
+                    self.push(self.now + time, Event::SyncOver { node: id, start });
                 }
                 Step::Idle => return Ok(()),
                 Step::Ended(reason) => return Err(Failure::Ended { node: id.0, reason }),
@@ -595,34 +718,85 @@ impl Sim {
         }
     }
 
+    /// The way of a message (Sim 5.1): cut, then its fate, then a hold.
     fn send(&mut self, message: Message) -> Result<(), Failure> {
-        let fate = self.network.send(message.from, message.to, self.now)?;
+        let link = (message.from, message.to);
+        let (weather_entry, weather) = self.faults.weather(link).unzip();
+        // It takes its place on the link, also if it is cut.
+        let fate = self.network.send(link.0, link.1, self.now, weather)?;
         let number = self.sent.len() as u64;
-        let dropped = self.drops.iter().position(|matches| matches(&message));
-        let arrival = if let Some(filter) = dropped {
-            drop(self.drops.remove(filter));
-            None
-        } else {
-            self.push(fate.arrival, Event::Arrive(number, message.clone()));
-            Some(fate.arrival)
-        };
+        // The entries that have an effect on this message.
+        let mut effects = self.faults.cutting(link);
+        let (mut way, mut arrival, mut copy_arrival) = (Way::Cut, None, None);
+        if effects.is_empty() {
+            let dropped = self.drops.iter().position(|matches| matches(&message));
+            if let Some(filter) = dropped {
+                drop(self.drops.remove(filter));
+                way = Way::Lost;
+            } else if fate.lost {
+                way = Way::Lost;
+                effects.extend(weather_entry);
+            } else if let Some(hold) = self.faults.hold(link, true) {
+                way = Way::Held;
+                effects.push(hold);
+                self.hold_back(number, &message, fate);
+                effects.extend(weather_entry.filter(|_| fate.copy.is_some()));
+            } else {
+                way = Way::OnItsWay;
+                arrival = Some(self.now + fate.delay);
+                copy_arrival = fate.copy.map(|delay| self.now + delay);
+                let times = [(arrival, false), (copy_arrival, true)];
+                for (at, copy) in times.into_iter().filter_map(|(at, copy)| Some((at?, copy))) {
+                    self.push(at, Event::Arrive(number, copy, message.clone()));
+                }
+                let changed = fate.copy.is_some() || fate.delay > self.settings.calm_delay;
+                effects.extend(weather_entry.filter(|_| changed));
+                if let Some(hold) = self.faults.hold(link, false) {
+                    effects.push(hold);
+                    self.held.push(Held {
+                        number,
+                        message: message.clone(),
+                        copy: true,
+                        by_all: false,
+                        delay: self.network.calm(fate.draws.held_delay),
+                    });
+                }
+            }
+        }
         self.write(trace::Event::Send {
             number,
             message: message.clone(),
-            way: if arrival.is_some() {
-                Way::OnItsWay
-            } else {
-                Way::Lost
-            },
+            way,
             arrival,
-            copy_arrival: None,
+            copy_arrival,
         });
+        for entry in effects {
+            self.mark(entry);
+        }
         self.sent.push(Sent {
             at: self.now,
             message,
             arrival,
         });
         Ok(())
+    }
+
+    /// A hold of *all* keeps the message back, and its second copy if it is doubled. Both
+    /// travel in calm weather once they are released.
+    fn hold_back(&mut self, number: u64, message: &Message, fate: Fate) {
+        let copy = fate.copy.map(|_| (true, fate.draws.copy_delay));
+        for (copy, draw) in [Some((false, fate.draws.held_delay)), copy]
+            .into_iter()
+            .flatten()
+        {
+            self.held.push(Held {
+                number,
+                message: message.clone(),
+                copy,
+                by_all: true,
+                delay: self.network.calm(draw),
+            });
+        }
     }
 }
 
@@ -715,6 +889,7 @@ mod tests {
     const TICK_OF_NODE: Event = Event::Tick {
         node: NODE,
         start: 1,
+        rate: None,
     };
     const SYNC_OVER: Event = Event::SyncOver {
         node: NODE,
@@ -728,6 +903,7 @@ mod tests {
         let tick = |node| Event::Tick {
             node: NodeId(node),
             start: 1,
+            rate: None,
         };
         for node in [3, 1, 2] {
             sim.push(500, tick(node));
@@ -743,7 +919,7 @@ mod tests {
     fn a_store_makes_the_node_busy_for_the_sync_time() {
         let mut sim = cluster(3);
         sim.events.clear();
-        sim.handle(Event::Arrive(0, vote_request())).unwrap();
+        sim.handle(Event::Arrive(0, false, vote_request())).unwrap();
         assert_eq!(sim.sent(), [], "nothing leaves before the sync is over");
         let waiting: Vec<_> = sim
             .events
@@ -758,12 +934,12 @@ mod tests {
     #[test]
     fn a_busy_node_keeps_messages_and_one_tick() {
         let mut sim = cluster(3);
-        sim.handle(Event::Arrive(0, vote_request())).unwrap();
+        sim.handle(Event::Arrive(0, false, vote_request())).unwrap();
         let second = Message {
             term: Term(6),
             ..vote_request()
         };
-        sim.handle(Event::Arrive(1, second)).unwrap();
+        sim.handle(Event::Arrive(1, false, second)).unwrap();
         sim.handle(TICK_OF_NODE).unwrap();
         sim.handle(TICK_OF_NODE).unwrap();
         let status = sim.status(NODE).unwrap();
@@ -779,7 +955,7 @@ mod tests {
         assert!(sim.status(NODE).is_some(), "it is up first");
         sim.take_down(NODE);
         let waiting = sim.events.len();
-        sim.handle(Event::Arrive(0, vote_request())).unwrap();
+        sim.handle(Event::Arrive(0, false, vote_request())).unwrap();
         sim.handle(TICK_OF_NODE).unwrap();
         assert_eq!(sim.status(NODE), None);
         assert_eq!(sim.sent(), []);
@@ -799,7 +975,7 @@ mod tests {
     fn a_trace_limit_stops_the_steps_of_one_event() {
         let mut sim = cluster(3);
         sim.events.clear();
-        sim.push(0, Event::Arrive(0, vote_request()));
+        sim.push(0, Event::Arrive(0, false, vote_request()));
         // Room for the arrival and for one step, but not for the second.
         let limit = sim.trace().events().len() as u64 + 2;
         sim.max_trace_events = limit;
@@ -816,7 +992,7 @@ mod tests {
     fn the_last_place_is_full_then_the_run_fails() {
         let mut sim = cluster(3);
         sim.network.places.insert((NODE, NodeId(2)), (0, PLACES));
-        sim.handle(Event::Arrive(0, vote_request())).unwrap();
+        sim.handle(Event::Arrive(0, false, vote_request())).unwrap();
         let full = Internal::PlacesFull {
             from: 1,
             to: 2,
@@ -833,7 +1009,7 @@ mod tests {
     #[test]
     fn the_events_of_a_vote_are_these() {
         let mut sim = cluster(3);
-        sim.handle(Event::Arrive(0, vote_request())).unwrap();
+        sim.handle(Event::Arrive(0, false, vote_request())).unwrap();
         sim.handle(SYNC_OVER).unwrap();
         let events = sim.trace().events();
         let names: Vec<String> = events.iter().map(|traced| name(&traced.event)).collect();

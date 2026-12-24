@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crabraft_core::NodeId;
+use crabraft_sim::Sim;
 use crabraft_sim::schedule::{Entry, Fault, Invalid, Target, check, draw};
 use crabraft_sim::settings::{Settings, TICK};
 
@@ -179,4 +180,24 @@ fn a_schedule_that_is_not_valid_is_named() {
     let twice = [pause(0, 5, 1), pause(0, 9, 1)];
     assert_eq!(check(&twice, 3), Err(Invalid::Order(0)));
     assert_eq!(check(&[pause(0, 5, 4)], 3), Err(Invalid::Value(0)));
+}
+
+#[test]
+fn removing_any_entry_leaves_a_valid_schedule() {
+    let mut removed = 0;
+    for seed in 0..16 {
+        let settings = Settings::draw(seed);
+        let whole = draw(seed, &settings);
+        for out in 0..whole.len() {
+            let mut shorter = whole.clone();
+            shorter.remove(out);
+            assert_eq!(check(&shorter, settings.nodes), Ok(()), "seed {seed}");
+            let mut sim = Sim::with_schedule(seed, settings.clone(), shorter).unwrap();
+            if let Err(failure) = sim.play() {
+                panic!("seed {seed} without entry {out}: {failure}");
+            }
+            removed += 1;
+        }
+    }
+    assert!(removed > 100, "{removed}");
 }

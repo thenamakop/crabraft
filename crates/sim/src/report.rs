@@ -69,6 +69,10 @@ fn node_of(event: &Event, sim: &Sim) -> Option<NodeId> {
             let sent = sim.sent().get(usize::try_from(*number).ok()?)?;
             Some(sent.message.to)
         }
-        Event::Begin { .. } | Event::End { .. } => None,
+        Event::EntryBegins { node, .. } => *node,
+        Event::Begin { .. }
+        | Event::End { .. }
+        | Event::EntryEnds { .. }
+        | Event::FirstEffect { .. } => None,
     }
 }
