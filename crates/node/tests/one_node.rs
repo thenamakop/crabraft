@@ -1,5 +1,8 @@
 //! A cluster of one node: the order of the steps, crashes and failures of the log.
 
+// Tests assert; the ban is for the code of the node.
+#![allow(clippy::disallowed_macros)]
+
 mod common;
 
 use common::Sink;

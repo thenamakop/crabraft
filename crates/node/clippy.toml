@@ -50,3 +50,12 @@ disallowed-methods = [
     { path = "std::path::Path::symlink_metadata", reason = "no file access" },
     { path = "std::path::Path::try_exists", reason = "no file access" },
 ]
+# The node never panics on purpose. These macros panic; the lints for the rest are in src/lib.rs.
+disallowed-macros = [
+    { path = "core::assert", reason = "panics; return an error" },
+    { path = "core::assert_eq", reason = "panics; return an error" },
+    { path = "core::assert_ne", reason = "panics; return an error" },
+    { path = "core::debug_assert", reason = "panics; return an error" },
+    { path = "core::debug_assert_eq", reason = "panics; return an error" },
+    { path = "core::debug_assert_ne", reason = "panics; return an error" },
+]

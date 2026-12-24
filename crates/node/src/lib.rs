@@ -1,6 +1,23 @@
 //! The order of work around the Raft core: write, sync, send, apply, answer, advance
 //! (Raft design 7.3, Sim 3.1).
 
+// The server runs this crate, so it never panics on purpose.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::disallowed_macros,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::unwrap_used
+    )
+)]
+#![cfg_attr(test, allow(clippy::disallowed_macros))]
+
 use std::collections::{BTreeMap, VecDeque};
 
 use crabraft_core::{
@@ -65,6 +82,9 @@ pub enum Ended {
     Storage(#[from] StorageError),
     #[error(transparent)]
     Core(#[from] StopReason),
+    /// The core refused a call that the loop makes only when it has to succeed.
+    #[error("a rule inside the core is broken: {0}")]
+    Broken(Error),
 }
 
 /// The one step of work that `step` did.
@@ -194,10 +214,13 @@ impl Node {
         loop {
             match self.turn {
                 Turn::Inputs(0) => self.turn = Turn::Tick,
-                Turn::Inputs(left) => {
-                    self.turn = Turn::Inputs(left - 1);
-                    return self.feed_input(exit);
-                }
+                Turn::Inputs(left) => match self.queue.pop_front() {
+                    Some(input) => {
+                        self.turn = Turn::Inputs(left.saturating_sub(1));
+                        return self.feed_input(input, exit);
+                    }
+                    None => self.turn = Turn::Tick,
+                },
                 Turn::Tick => {
                     self.turn = Turn::Readys;
                     if self.tick_due {
@@ -212,7 +235,7 @@ impl Node {
                     }
                     Ok(None) if self.queue.is_empty() && !self.tick_due => return Step::Idle,
                     Ok(None) => self.turn = Turn::Inputs(self.queue.len()),
-                    Err(error) => return self.end(stop_reason(&error).into()),
+                    Err(error) => return self.end(ended(error)),
                 },
             }
         }
@@ -233,13 +256,12 @@ impl Node {
         &self.machine
     }
 
-    fn feed_input(&mut self, exit: &mut impl Exit) -> Step {
-        let input = self.queue.pop_front();
-        let fed = match input.expect("the round counted the inputs that wait") {
+    fn feed_input(&mut self, input: Input, exit: &mut impl Exit) -> Step {
+        let fed = match input {
             Input::Message(message) => match self.core.step(message) {
                 Ok(Stepped::Done) => Fed::Done,
                 Ok(Stepped::Ignored(reason)) => Fed::Ignored(reason),
-                Err(error) => return self.stopped_by(&error),
+                Err(error) => return self.stopped_by(error),
             },
             Input::Propose { request, command } => match self.core.propose(command) {
                 Ok((term, index)) => {
@@ -255,7 +277,7 @@ impl Node {
                     exit.answer(request, Answer::TooLarge);
                     Fed::TooLarge
                 }
-                Err(error) => return self.stopped_by(&error),
+                Err(error) => return self.stopped_by(error),
             },
         };
         self.answer_unknown_if_not_leading(exit);
@@ -265,16 +287,22 @@ impl Node {
     fn feed_tick(&mut self, exit: &mut impl Exit) -> Step {
         self.tick_due = false;
         if let Err(error) = self.core.tick() {
-            return self.stopped_by(&error);
+            return self.stopped_by(error);
         }
         self.answer_unknown_if_not_leading(exit);
         Step::Feed(Fed::Done)
     }
 
-    fn stopped_by(&mut self, error: &Error) -> Step {
-        let reason = stop_reason(error);
-        self.ended = Some(reason.into());
-        Step::Feed(Fed::Stopped(reason))
+    /// The answer of the core to an input that was fed to it.
+    fn stopped_by(&mut self, error: Error) -> Step {
+        match error {
+            Error::Stopped(reason) => {
+                self.ended = Some(reason.into());
+                Step::Feed(Fed::Stopped(reason))
+            }
+            // The core took no input, so there is no feed to report.
+            other => self.end(Ended::Broken(other)),
+        }
     }
 
     /// A node that no longer leads can't say what became of the writes that wait.
@@ -304,7 +332,7 @@ impl Node {
                     return self.work_on(ready, Stage::Answer, exit);
                 };
                 self.machine.apply(entry);
-                (Step::Apply, Stage::Apply(position + 1))
+                (Step::Apply, Stage::Apply(position.saturating_add(1)))
             }
             Stage::Answer => {
                 for entry in &ready.committed {
@@ -316,7 +344,7 @@ impl Node {
             }
             Stage::Advance => {
                 if let Err(error) = self.core.advance() {
-                    return self.end(stop_reason(&error).into());
+                    return self.end(ended(error));
                 }
                 self.answer_unknown_if_not_leading(exit);
                 return Step::Advance;
@@ -345,11 +373,100 @@ impl Node {
     }
 }
 
-/// The loop feeds the core only between an `advance` and the next `ready`, and `propose`'s
-/// other errors are answered where it is called. So the core has stopped.
-fn stop_reason(error: &Error) -> StopReason {
+/// The loop calls the core only between an `advance` and the next `ready`, and it answers
+/// `propose`'s own errors where it calls it. Any other error than a stop is a broken rule
+/// inside the core (Raft design 7.1).
+fn ended(error: Error) -> Ended {
     match error {
-        Error::Stopped(reason) => *reason,
-        other => unreachable!("{other} from a call that can only report a stop"),
+        Error::Stopped(reason) => Ended::Core(reason),
+        other => Ended::Broken(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crabraft_core::{ENTRY_OVERHEAD, MAX_COMMAND_BYTES};
+
+    /// Counts what leaves the node.
+    #[derive(Default)]
+    struct Sink(u32);
+
+    impl Exit for Sink {
+        fn send(&mut self, _: Message) {
+            self.0 += 1;
+        }
+
+        fn answer(&mut self, _: RequestId, _: Answer) {
+            self.0 += 1;
+        }
+    }
+
+    fn started() -> Node {
+        let config = Config {
+            id: NodeId(1),
+            members: vec![NodeId(1), NodeId(2), NodeId(3)],
+            election_ticks: 10,
+            heartbeat_ticks: 1,
+            stability_checks: false,
+            max_batch_bytes: MAX_COMMAND_BYTES + ENTRY_OVERHEAD,
+            max_batch_entries: 1024,
+        };
+        Node::start(create(), config, 7).unwrap()
+    }
+
+    /// A node whose core has a `Ready` that the loop does not know about.
+    fn broken() -> Node {
+        let mut node = started();
+        for _ in 0..20 {
+            node.core.tick().unwrap();
+        }
+        assert!(node.core.ready().unwrap().is_some());
+        node
+    }
+
+    fn expect_broken(mut node: Node) {
+        let end = Step::Ended(Ended::Broken(Error::ReadyOutstanding));
+        let mut sink = Sink::default();
+        assert_eq!(node.step(&mut sink), end);
+        assert_eq!(node.step(&mut sink), end);
+        assert_eq!(sink.0, 0);
+    }
+
+    #[test]
+    fn a_broken_ready_ends_the_node() {
+        expect_broken(broken());
+    }
+
+    #[test]
+    fn a_broken_feed_ends_the_node_without_a_feed_step() {
+        let heartbeat = Message {
+            from: NodeId(2),
+            to: NodeId(1),
+            term: Term(1),
+            body: crabraft_core::Body::VoteReply { granted: false },
+        };
+        let proposal = Input::Propose {
+            request: RequestId(1),
+            command: vec![1],
+        };
+        for input in [Input::Message(heartbeat), proposal] {
+            let mut node = broken();
+            node.enqueue(input);
+            node.turn = Turn::Inputs(1);
+            expect_broken(node);
+        }
+        let mut node = broken();
+        node.tick();
+        node.turn = Turn::Tick;
+        expect_broken(node);
+    }
+
+    #[test]
+    fn an_empty_queue_goes_on_to_the_tick() {
+        let mut node = started();
+        node.tick();
+        node.turn = Turn::Inputs(1);
+        assert_eq!(node.step(&mut Sink::default()), Step::Feed(Fed::Done));
     }
 }

@@ -1,5 +1,8 @@
 //! Three node objects whose messages the test carries by hand.
 
+// Tests assert; the ban is for the code of the node.
+#![allow(clippy::disallowed_macros)]
+
 mod common;
 
 use common::Sink;
