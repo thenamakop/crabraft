@@ -142,6 +142,8 @@ When a running node has work and isn't busy, the simulator calls `step` again an
 
 While a node is busy or paused, messages and requests are put into its queue, and ticks only set "a tick is due". While it is down, both are lost.
 
+After a restart, the first tick comes one full period after the start. The first ticks differ (section 6.4) because with equal ones a calm run stays in lockstep, and a tick directly after a heartbeat (section 8.3, second condition) never happens.
+
 Steps without a sync take no time. So a run explores different orders of messages, faults and syncs, but not a slow state machine.
 
 ### 4.3 Randomness
@@ -289,6 +291,7 @@ The settings are drawn first, then the schedule:
 | Client's deadline for one operation | 2*E* + *n* × *W* ticks, with *n* nodes |
 | Calm weather | Delay of 1 to 500 units, no loss, no doubling |
 | Normal sync time *S* | 250 units |
+| First tick of each node | 1 to 1,000 units after its first start, drawn for each node |
 
 The schedule is drawn from these ranges:
 
@@ -645,7 +648,7 @@ A **summary** of a node is: role (`u8`), term (`u64`), vote (optional `u64`), co
 
 | Kind | Event | Fields after the common part |
 | --- | --- | --- |
-| 1 | Begin of the run | Version of the trace format (`u16`), seed (`u64`), all settings in the order of section 6.4 (`u64` each; the switch as a list with one value per node, in the order of the ids), the list of schedule entries with number, time, kind and arguments |
+| 1 | Begin of the run | Version of the trace format (`u16`), seed (`u64`), all settings in the order of section 6.4 (`u64` each; the switch and the first ticks as lists with one value per node, in the order of the ids), the list of schedule entries with number, time, kind and arguments |
 | 2 | Part of the run | Part (`u8`: faulty period, healed period, end) |
 | 3 | Schedule entry begins | Its number (`u64`), chosen node (optional `u64`) |
 | 4 | Schedule entry ends | Its number (`u64`) |
@@ -921,7 +924,7 @@ The file is JSON, one file per failure, read with `serde_json`. Unknown fields a
 | `note` | One sentence: what went wrong |
 | `commit` | The commit on which it failed. Only for the record |
 | `seed` | Needed for the run: first election timeouts, message fates and the details of entries are looked up from it (section 4.3) |
-| `settings` | All settings of section 6.4, with their values. The switch is a list with one value per node, in the order of the ids |
+| `settings` | All settings of section 6.4, with their values. The switch and the first ticks are lists with one value per node, in the order of the ids |
 | `schedule` | The entries, each with its number, time, kind and arguments. The numbers are those of the original run, because they select the streams |
 | `condition` | A name from the list below |
 | `expect` | `pass`, or the name of the property that breaks |
