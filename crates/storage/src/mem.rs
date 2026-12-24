@@ -1,5 +1,6 @@
 //! The log in memory: synced records, and at most one that isn't.
 
+use crate::process::{Operation, Process};
 use crate::record::Record;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +24,8 @@ pub struct MemLog {
     unsynced: Option<Record>,
     /// The planted failure: the operation and how many calls of it are left until it fails.
     fail: Option<(LogOp, u32)>,
+    /// Boxed, to keep the log small where an error returns it.
+    process: Box<Process>,
 }
 
 impl MemLog {
@@ -31,6 +34,9 @@ impl MemLog {
     /// # Errors
     /// If the planted failure is due, or the record before it isn't synced.
     pub fn write(&mut self, record: Record) -> Result<(), StorageError> {
+        if !self.process.operate(Operation::Write) {
+            return Err(StorageError::Failed(LogOp::Write));
+        }
         self.run(LogOp::Write)?;
         if self.unsynced.is_some() {
             return Err(StorageError::Unsynced);
@@ -44,6 +50,9 @@ impl MemLog {
     /// # Errors
     /// If the planted failure is due. The record then stays unsynced.
     pub fn sync(&mut self) -> Result<(), StorageError> {
+        if !self.process.operate(Operation::Sync) {
+            return Err(StorageError::Failed(LogOp::Sync));
+        }
         self.run(LogOp::Sync)?;
         self.synced.extend(self.unsynced.take());
         Ok(())
@@ -71,6 +80,12 @@ impl MemLog {
         self.fail = Some((op, nth));
     }
 
+    /// The operations of this start. The caller of a node counts its messages and answers
+    /// here, after the step that gave them: no step has both them and an operation of the log.
+    pub fn process(&mut self) -> &mut Process {
+        &mut self.process
+    }
+
     fn run(&mut self, op: LogOp) -> Result<(), StorageError> {
         if let Some((planted, left)) = &mut self.fail
             && *planted == op
@@ -90,6 +105,7 @@ mod tests {
     use crabraft_core::{HardState, Term};
 
     use super::*;
+    use crate::process::Planned;
     use crate::record::Body;
 
     fn record(term: u64) -> Record {
@@ -148,6 +164,26 @@ mod tests {
         let mut log = log();
         assert_eq!(log.write(record(3)), Err(StorageError::Unsynced));
         assert_eq!(terms(&log), [1, 2]);
+    }
+
+    /// The counts of synced and of all records after a write and a sync, with a crash at
+    /// the `k`-th of the two.
+    fn crashed_at(k: u64, done: bool) -> (usize, usize) {
+        let mut log = MemLog::default();
+        log.process().plan(k, Planned { tag: 0, done });
+        let written = log.write(record(1));
+        let synced = written.and_then(|()| log.sync());
+        assert_eq!(synced.is_ok(), k == 2 && done, "nothing works after it");
+        assert!(log.process().crashed().is_some());
+        (log.synced().len(), log.records().count())
+    }
+
+    #[test]
+    fn a_crash_at_a_write_or_a_sync_does_it_or_not() {
+        assert_eq!(crashed_at(1, false), (0, 0));
+        assert_eq!(crashed_at(1, true), (0, 1));
+        assert_eq!(crashed_at(2, false), (0, 1));
+        assert_eq!(crashed_at(2, true), (1, 1));
     }
 
     #[test]

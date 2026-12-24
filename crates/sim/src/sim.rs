@@ -5,15 +5,15 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crabraft_core::{Config, ENTRY_OVERHEAD, MAX_COMMAND_BYTES, Message, NodeId, Role, Status};
 use crabraft_node::{Answer, Ended, Exit, Input, Node, RequestId, Step, create};
-use crabraft_storage::{MemLog, replay};
+use crabraft_storage::{Crashed, MemLog, Operation, Planned, Process, replay};
 
 use crate::Outcome;
 use crate::checks::{Checked, Checker, Property, Violation};
 use crate::faults::{self, Faults};
 use crate::network::{Fate, Internal, Network};
 use crate::record::Record;
-use crate::rng::core_seed;
-use crate::schedule::{self, Entry, Invalid};
+use crate::rng::{below, core_seed, entry_stream};
+use crate::schedule::{self, Entry, Fault, Invalid};
 use crate::settings::{Refused, Settings, TICK};
 use crate::trace::{self, StartResult, Summary, Trace, Way};
 use crate::view::View;
@@ -93,6 +93,21 @@ enum Event {
     EntryBegins(usize),
     /// The entry with this number ends.
     EntryEnds(u64),
+    /// The node that a crash of the schedule has ended starts again.
+    Restart {
+        node: NodeId,
+        entry: u64,
+    },
+}
+
+/// What a crash does when it comes.
+#[derive(Debug)]
+struct Downfall {
+    power: bool,
+    /// After a power failure: an unsynced record has reached the disk.
+    keep_unsynced: bool,
+    /// The units up to the restart. `None` for a script, which starts its nodes itself.
+    restart_after: Option<u64>,
 }
 
 /// A message, or a copy of one, that a hold keeps back.
@@ -163,6 +178,13 @@ pub struct Sim {
     faults: Faults,
     /// In the order in which they were held.
     held: Vec<Held>,
+    /// By the number of the entry, or of the crash of a script.
+    downfalls: BTreeMap<u64, Downfall>,
+    /// The number of the crash that ended each node last.
+    ended_by: BTreeMap<NodeId, u64>,
+    /// The crashes and the requests of a script so far.
+    script_crashes: u64,
+    script_requests: u64,
 }
 
 impl Sim {
@@ -225,6 +247,10 @@ impl Sim {
             schedule,
             faults: Faults::default(),
             held: Vec::new(),
+            downfalls: BTreeMap::new(),
+            ended_by: BTreeMap::new(),
+            script_crashes: 0,
+            script_requests: 0,
             settings,
         };
         let begin = trace::Event::Begin {
@@ -321,12 +347,14 @@ impl Sim {
             .or_else(|| Some(slot.node.as_ref()?.disk()))
     }
 
-    /// Starts a node that is down, with this seed for its core. Its first tick comes one
-    /// period later. Says which checks ran at the start.
+    /// Starts a node that is down. The seed of its core comes from the crash that ended it
+    /// last. Its first tick comes one period later. Says which checks ran at the start.
     ///
     /// # Errors
     /// The node is not down, does not start, or a check fails.
-    pub fn start_again(&mut self, node: NodeId, core_seed: u64) -> Result<Vec<Property>, Failure> {
+    pub fn start_again(&mut self, node: NodeId) -> Result<Vec<Property>, Failure> {
+        let ended_by = self.ended_by.get(&node).copied().unwrap_or_default();
+        let core_seed = entry_stream(self.seed, ended_by).0;
         let ran = self.start_node(node, core_seed, self.period(node))?;
         self.work(node)?;
         Ok(ran)
@@ -376,14 +404,101 @@ impl Sim {
         self.drops.push(Box::new(matches));
     }
 
-    /// Ends a node between two steps.
-    pub fn take_down(&mut self, node: NodeId) {
-        if let Some(slot) = self.nodes.get_mut(&node)
-            && let Some(running) = slot.node.take()
-        {
-            slot.log = Some(running.into_log());
-            slot.busy = false;
-            slot.inbox.clear();
+    /// Ends the process of a node at its `k`-th operation from now on, 0 is at once. A node
+    /// that is down is not touched. Crashes of a script are numbered from 0 in the order of
+    /// the calls, and the number chooses the stream for what chance decides.
+    pub fn crash(&mut self, node: NodeId, power: bool, k: u64) {
+        let number = self.script_crashes;
+        self.script_crashes += 1;
+        self.plan_crash(node, number, k, power, None);
+    }
+
+    /// Gives a node a command of a client, as a script does, and lets it work. A node that
+    /// is down loses it.
+    ///
+    /// # Errors
+    /// Why the run failed.
+    pub fn propose(&mut self, node: NodeId, command: Vec<u8>) -> Result<RequestId, Failure> {
+        let request = RequestId(self.script_requests);
+        self.script_requests += 1;
+        if self.give(node, Input::Propose { request, command }) {
+            self.held_back(node);
+            self.work(node)?;
+        }
+        Ok(request)
+    }
+
+    /// Puts an input into the queue of a node that is up. Says whether it is up.
+    fn give(&mut self, id: NodeId, input: Input) -> bool {
+        let slot = self.nodes.get_mut(&id);
+        let queued = slot.and_then(|slot| {
+            slot.node.as_mut()?.enqueue(input.clone());
+            slot.inbox.push_back(input);
+            Some(())
+        });
+        queued.is_some()
+    }
+
+    fn plan_crash(
+        &mut self,
+        id: NodeId,
+        number: u64,
+        k: u64,
+        power: bool,
+        restart_after: Option<u64>,
+    ) {
+        let (_, _, mut details) = entry_stream(self.seed, number);
+        let done = below(&mut details, 2) == 1;
+        let keep_unsynced = below(&mut details, 2) == 1;
+        let downfall = Downfall {
+            power,
+            keep_unsynced,
+            restart_after,
+        };
+        self.downfalls.insert(number, downfall);
+        let Some((node, _)) = self.up(id, None) else {
+            return;
+        };
+        if k == 0 {
+            self.end_process(id, number, None);
+        } else {
+            node.process().plan(k, Planned { tag: number, done });
+        }
+    }
+
+    /// The process of a node that is up ends, because of the crash `number`.
+    fn end_process(&mut self, id: NodeId, number: u64, operation: Option<(u64, Operation)>) {
+        let Some(downfall) = self.downfalls.remove(&number) else {
+            return;
+        };
+        let Some(slot) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        let start = slot.start;
+        if let Some(running) = slot.node.take() {
+            let mut log = running.into_log();
+            if downfall.power {
+                log.power_failure(downfall.keep_unsynced);
+            }
+            slot.log = Some(log);
+        }
+        slot.busy = false;
+        slot.inbox.clear();
+        self.write(trace::Event::Crash {
+            node: id,
+            start,
+            entry: number,
+            operation,
+            power: downfall.power,
+        });
+        self.ended_by.insert(id, number);
+        if let Some(after) = downfall.restart_after {
+            self.mark(number);
+            let restart = Event::Restart {
+                node: id,
+                entry: number,
+            };
+            self.push(self.now + after, restart);
         }
     }
 
@@ -410,10 +525,11 @@ impl Sim {
             .nodes
             .get_mut(&id)
             .ok_or_else(|| refused("there is no such node".to_owned()))?;
-        let log = slot
+        let mut log = slot
             .log
             .take()
             .ok_or_else(|| refused("it is not down".to_owned()))?;
+        *log.process() = Process::default();
         let node = match Node::start(log, config, core_seed) {
             Ok(node) => node,
             Err(failed) => {
@@ -529,21 +645,14 @@ impl Sim {
         match event {
             Event::Arrive(number, copy, message) => {
                 let id = message.to;
-                let slot = self.nodes.get_mut(&id);
                 // A node that is down loses the message. One that has restarted gets it.
-                let queued = slot.and_then(|slot| {
-                    let node = slot.node.as_mut()?;
-                    let input = Input::Message(message);
-                    node.enqueue(input.clone());
-                    slot.inbox.push_back(input);
-                    Some(())
-                });
+                let queued = self.give(id, Input::Message(message));
                 self.write(trace::Event::Arrive {
                     number,
                     copy,
-                    queued: queued.is_some(),
+                    queued,
                 });
-                if queued.is_some() {
+                if queued {
                     self.held_back(id);
                 }
                 self.work(id)
@@ -583,6 +692,14 @@ impl Sim {
                 Ok(())
             }
             Event::EntryEnds(number) => self.entry_ends(number),
+            Event::Restart { node, entry } => {
+                // A script may have started it already.
+                if self.status(node).is_some() {
+                    return Ok(());
+                }
+                self.write(trace::Event::EntryEnds { entry });
+                self.start_again(node).map(|_| ())
+            }
         }
     }
 
@@ -590,6 +707,15 @@ impl Sim {
         let entry = &self.schedule[place];
         let (number, duration) = (entry.number, entry.fault.duration());
         let (node, active) = faults::resolve(&entry.fault, self.leader());
+        let crash = match entry.fault {
+            Fault::Crash {
+                power,
+                k,
+                restart_after,
+                ..
+            } => Some((power, k, restart_after)),
+            _ => None,
+        };
         self.write(trace::Event::EntryBegins {
             entry: number,
             node,
@@ -597,6 +723,9 @@ impl Sim {
         if let Some((active, duration)) = active.zip(duration) {
             self.faults.begin(number, active);
             self.push(self.now + duration, Event::EntryEnds(number));
+        }
+        if let Some((node, (power, k, restart_after))) = node.zip(crash) {
+            self.plan_crash(node, number, k, power, Some(restart_after));
         }
     }
 
@@ -657,6 +786,17 @@ impl Sim {
             let waiting = node.queued();
             let step = node.step(&mut outbox);
             let fed_input = node.queued() < waiting;
+            // What leaves is counted in the order of leaving. After a crash nothing leaves.
+            let process = node.process();
+            outbox
+                .messages
+                .retain(|_| process.operate(Operation::Message));
+            outbox
+                .answers
+                .retain(|_| process.operate(Operation::Answer));
+            if let Some(crashed) = process.crashed() {
+                return self.crashed_step(id, outbox, crashed);
+            }
             // One `Store` for each `Ready`, until a `Ready` is split into several records.
             let stored = step == Step::Store;
             *busy = stored;
@@ -675,13 +815,7 @@ impl Sim {
                 self.write(event);
             }
             for (request, answer) in outbox.answers {
-                self.write(trace::Event::Answer {
-                    node: id,
-                    // Before sessions there is no client.
-                    client: 0,
-                    request,
-                    answer,
-                });
+                self.answered(id, request, answer);
             }
             let number = (self.trace.events().len() as u64).saturating_sub(1);
             let checked = match step {
@@ -695,11 +829,7 @@ impl Sim {
             };
             self.judged(checked, start)?;
             for message in outbox.messages {
-                // Before it enters the network.
-                let number = self.trace.events().len() as u64;
-                let checked = self.checker.before_send(&message, number);
-                self.judged(checked, start)?;
-                self.send(message)?;
+                self.leave(start, message)?;
             }
             match step {
                 Step::Store => {
@@ -716,6 +846,43 @@ impl Sim {
                 _ => {}
             }
         }
+    }
+
+    fn answered(&mut self, node: NodeId, request: RequestId, answer: Answer) {
+        self.write(trace::Event::Answer {
+            node,
+            // Before sessions there is no client.
+            client: 0,
+            request,
+            answer,
+        });
+    }
+
+    /// A message leaves a node: it is checked, and then it enters the network.
+    fn leave(&mut self, start: u64, message: Message) -> Result<(), Failure> {
+        let number = self.trace.events().len() as u64;
+        let checked = self.checker.before_send(&message, number);
+        self.judged(checked, start)?;
+        self.send(message)
+    }
+
+    /// The step in which a process ended: what left before the crash counts, and nothing
+    /// else of the step does (Sim 7.4).
+    fn crashed_step(
+        &mut self,
+        id: NodeId,
+        outbox: Outbox,
+        crashed: Crashed,
+    ) -> Result<(), Failure> {
+        let start = self.nodes.get(&id).map_or(0, |slot| slot.start);
+        for message in outbox.messages {
+            self.leave(start, message)?;
+        }
+        for (request, answer) in outbox.answers {
+            self.answered(id, request, answer);
+        }
+        self.end_process(id, crashed.tag, Some((crashed.operation, crashed.kind)));
+        Ok(())
     }
 
     /// The way of a message (Sim 5.1): cut, then its fate, then a hold.
@@ -953,7 +1120,7 @@ mod tests {
     fn a_node_that_is_down_loses_messages_and_ticks() {
         let mut sim = cluster(3);
         assert!(sim.status(NODE).is_some(), "it is up first");
-        sim.take_down(NODE);
+        sim.crash(NODE, false, 0);
         let waiting = sim.events.len();
         sim.handle(Event::Arrive(0, false, vote_request())).unwrap();
         sim.handle(TICK_OF_NODE).unwrap();

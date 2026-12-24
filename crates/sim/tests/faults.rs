@@ -5,12 +5,14 @@
 
 use std::collections::BTreeSet;
 
-use crabraft_core::NodeId;
+use crabraft_core::{Config, ENTRY_OVERHEAD, MAX_COMMAND_BYTES, NodeId};
+use crabraft_node::Answer;
 use crabraft_sim::Sim;
-use crabraft_sim::rng::{Draws, draws};
+use crabraft_sim::rng::{Draws, below, draws, entry_stream};
 use crabraft_sim::schedule::{Entry, Fault, Shape, Target};
 use crabraft_sim::settings::{Settings, TICK};
 use crabraft_sim::trace::{Event, Way};
+use crabraft_storage::{MemLog, Operation};
 
 const SEED: u64 = 7;
 /// By then a calm run has a leader and sends a heartbeat every tick.
@@ -572,9 +574,9 @@ fn a_node_that_is_down_loses_it_and_a_restarted_one_gets_it() {
     let arrival = first.arrival.unwrap();
     for restart in [false, true] {
         let mut sim = run(Vec::new(), first.at);
-        sim.take_down(follower);
+        sim.crash(follower, false, 0);
         if restart {
-            sim.start_again(follower, 1).unwrap();
+            sim.start_again(follower).unwrap();
         }
         sim.run_until(arrival, |_| false).unwrap();
         let queued = sim.trace().events().iter().find_map(|t| match t.event {
@@ -583,4 +585,266 @@ fn a_node_that_is_down_loses_it_and_a_restarted_one_gets_it() {
         });
         assert_eq!(queued, Some(restart));
     }
+}
+
+/// A number of an entry whose stream says this: the operation at the crash is done or not,
+/// and an unsynced record survives a power failure or not. The first two numbers that the
+/// stream draws after the core seeds, in this order.
+fn number_with(done: bool, keep: bool) -> u64 {
+    (0..1000)
+        .find(|&number| {
+            let (_, _, mut details) = entry_stream(SEED, number);
+            let drawn = (below(&mut details, 2) == 1, below(&mut details, 2) == 1);
+            drawn == (done, keep)
+        })
+        .unwrap()
+}
+
+fn crash(number: u64, at: u64, node: NodeId, power: bool, k: u64, ticks: u64) -> Entry {
+    let fault = Fault::Crash {
+        target: Target::Node(node),
+        power,
+        k,
+        restart_after: ticks * TICK,
+    };
+    entry(number, at, fault)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Crashed {
+    at: u64,
+    number: u64,
+    node: NodeId,
+    entry: u64,
+    operation: Option<(u64, Operation)>,
+}
+
+fn crashes(sim: &Sim) -> Vec<Crashed> {
+    let events = sim.trace().events().iter();
+    events
+        .filter_map(|traced| match traced.event {
+            Event::Crash {
+                node,
+                entry,
+                operation,
+                ..
+            } => Some(Crashed {
+                at: traced.time,
+                number: traced.number,
+                node,
+                entry,
+                operation,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The synced records of a node, and all of them.
+fn records(sim: &Sim, node: NodeId) -> (usize, usize) {
+    let disk = sim.disk(node).unwrap();
+    (disk.synced().len(), disk.records().count())
+}
+
+/// The answers, each with the number of its event.
+fn answers(sim: &Sim) -> Vec<(u64, Answer)> {
+    let events = sim.trace().events().iter();
+    events
+        .filter_map(|traced| match traced.event {
+            Event::Answer { answer, .. } => Some((traced.number, answer)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_killed_process_keeps_its_unsynced_record() {
+    let (node, store) = first_store();
+    // The write is the first operation of the node, the sync its second one.
+    let entry = crash(number_with(false, false), 0, node, false, 2, 5);
+    let mut sim = run(vec![entry], store);
+    assert_eq!(sim.status(node), None);
+    assert_eq!(records(&sim, node), (0, 1));
+    assert_eq!(crashes(&sim)[0].operation, Some((3, Operation::Sync)));
+    sim.run_until(store + 5 * TICK, |_| false).unwrap();
+    assert!(sim.status(node).is_some());
+    assert_eq!(records(&sim, node).0, 1);
+}
+
+#[test]
+fn a_power_failure_can_drop_it() {
+    let (node, store) = first_store();
+    for (keep, left) in [(false, (0, 0)), (true, (1, 1))] {
+        let entry = crash(number_with(false, keep), 0, node, true, 2, 5);
+        let sim = run(vec![entry], store);
+        assert_eq!(records(&sim, node), left, "keep {keep}");
+    }
+}
+
+#[test]
+fn a_crash_of_a_node_that_is_down_begins_and_has_no_effect() {
+    let (_, follower) = roles();
+    let entries = vec![
+        crash(0, T, follower, false, 0, 20),
+        crash(1, T + TICK, follower, false, 0, 5),
+    ];
+    let mut sim = run(entries, T + 19 * TICK);
+    assert_eq!(chosen(&sim), [Some(follower), Some(follower)]);
+    assert_eq!(effects(&sim), [0]);
+    assert_eq!(crashes(&sim).len(), 1);
+    assert_eq!(sim.status(follower), None);
+    sim.run_until(T + 20 * TICK, |_| false).unwrap();
+    assert!(sim.status(follower).is_some(), "after its own time");
+}
+
+#[test]
+fn a_waiting_crash_is_dropped_when_the_node_ends_for_another_reason() {
+    let (_, follower) = roles();
+    let waits = crash(0, T, follower, false, 30, 5);
+    let alone = run(vec![waits.clone()], T + 100 * TICK);
+    assert_eq!(crashes(&alone)[0].entry, 0, "it would get there");
+    let entries = vec![waits, crash(1, T + TICK, follower, false, 0, 2)];
+    let sim = run(entries, T + 100 * TICK);
+    let ended: Vec<u64> = crashes(&sim).iter().map(|c| c.entry).collect();
+    assert_eq!(ended, [1]);
+    assert_eq!(effects(&sim), [1]);
+}
+
+#[test]
+fn after_a_crash_at_the_first_message_no_later_one_enters() {
+    let (leader, _) = roles();
+    let calm = run(Vec::new(), T + TICK);
+    let round: Vec<Sent> = sends(&calm)
+        .into_iter()
+        .filter(|s| s.from == leader && s.at == T)
+        .collect();
+    assert_eq!(round.len(), 2, "one heartbeat for each follower");
+    for (done, left) in [(false, 0), (true, 1)] {
+        let entry = crash(number_with(done, false), T, leader, false, 1, 100);
+        let sim = run(vec![entry], T + 5 * TICK);
+        let sent = sends(&sim)
+            .into_iter()
+            .filter(|s| s.from == leader && s.at >= T)
+            .count();
+        assert_eq!(sent, left, "done {done}");
+        assert_eq!(crashes(&sim)[0].operation.unwrap().1, Operation::Message);
+    }
+}
+
+#[test]
+fn a_message_sent_before_a_crash_is_checked() {
+    let (node, _) = first_store();
+    let entry = crash(number_with(true, false), 0, node, false, 3, 5);
+    let sim = run(vec![entry], 20 * TICK);
+    let crashed = &crashes(&sim)[0];
+    let events = sim.trace().events().iter();
+    let sent: Vec<u64> = events
+        .filter(|t| t.time == crashed.at)
+        .filter_map(|t| match &t.event {
+            Event::Send { message, .. } if message.from == node => Some(t.number),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent.len(), 1, "the first of two vote requests");
+    assert!(sent[0] < crashed.number);
+}
+
+#[test]
+fn a_vote_that_leaves_in_a_crash_is_in_the_record() {
+    let calm = run(Vec::new(), T);
+    let events = calm.trace().events().iter();
+    let mut replies = events.filter_map(|t| match &t.event {
+        Event::Send { message, .. } => match message.body {
+            crabraft_core::Body::VoteReply { granted: true } => {
+                Some((message.from, message.to, message.term, t.time))
+            }
+            _ => None,
+        },
+        _ => None,
+    });
+    let (voter, candidate, term, at) = replies.next().unwrap();
+    // Its write, its sync, and then the reply.
+    for (done, known) in [(false, None), (true, Some(candidate))] {
+        let entry = crash(number_with(done, false), 0, voter, false, 3, 100);
+        let sim = run(vec![entry], at);
+        assert_eq!(crashes(&sim)[0].operation, Some((4, Operation::Message)));
+        assert_eq!(sim.record().vote(voter, term), known, "done {done}");
+    }
+}
+
+#[test]
+fn an_answer_before_a_crash_is_in_the_trace() {
+    let (leader, follower) = roles();
+    let mut sim = run(Vec::new(), T);
+    // The answer, and then the reply to the next heartbeat.
+    sim.crash(follower, false, 2);
+    sim.propose(follower, vec![1]).unwrap();
+    sim.run_until(T + 5 * TICK, |_| false).unwrap();
+    let answer = Answer::NotLeader {
+        leader: Some(leader),
+    };
+    let found = answers(&sim);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].1, answer);
+    assert!(found[0].0 < crashes(&sim)[0].number);
+}
+
+#[test]
+fn an_answer_at_a_crash_leaves_or_not_by_chance() {
+    let (_, follower) = roles();
+    for (done, left) in [(false, 0), (true, 1)] {
+        let entry = crash(number_with(done, false), T, follower, false, 1, 100);
+        let mut sim = run(vec![entry], T);
+        sim.propose(follower, vec![1]).unwrap();
+        let crashed = &crashes(&sim)[0];
+        assert_eq!(crashed.operation.unwrap().1, Operation::Answer);
+        let found = answers(&sim);
+        assert_eq!(found.len(), left, "done {done}");
+        assert!(found.iter().all(|&(number, _)| number < crashed.number));
+        // The step of the crash has no event of its own.
+        let fed = sim.trace().events().iter().any(|t| {
+            matches!(&t.event, Event::Feed { node, input: Some(crabraft_node::Input::Propose { .. }), .. } if *node == follower)
+        });
+        assert!(!fed);
+    }
+}
+
+#[test]
+fn a_restart_takes_its_seed_from_the_entry() {
+    let (_, follower) = roles();
+    let timeout = |core_seed| {
+        let config = Config {
+            id: follower,
+            members: (1..=3).map(NodeId).collect(),
+            election_ticks: 8,
+            heartbeat_ticks: 1,
+            stability_checks: false,
+            max_batch_bytes: MAX_COMMAND_BYTES + ENTRY_OVERHEAD,
+            max_batch_entries: 1024,
+        };
+        let restored = crabraft_storage::replay(MemLog::default().synced());
+        let core = crabraft_core::Node::new(config, restored, core_seed).unwrap();
+        core.status().timeout
+    };
+    let expected = [5, 9].map(|number| timeout(entry_stream(SEED, number).0));
+    assert_ne!(
+        expected[0], expected[1],
+        "the two numbers can be told apart"
+    );
+    for (number, expected) in [5, 9].into_iter().zip(expected) {
+        let entry = crash(number, T, follower, false, 0, 2);
+        let sim = run(vec![entry], T + 2 * TICK);
+        assert_eq!(sim.status(follower).unwrap().timeout, expected);
+    }
+}
+
+#[test]
+fn a_script_numbers_its_crashes_from_0() {
+    let mut sim = run(Vec::new(), T);
+    sim.crash(NodeId(1), false, 0);
+    sim.start_again(NodeId(1)).unwrap();
+    sim.crash(NodeId(2), true, 0);
+    let numbers: Vec<(NodeId, u64)> = crashes(&sim).iter().map(|c| (c.node, c.entry)).collect();
+    assert_eq!(numbers, [(NodeId(1), 0), (NodeId(2), 1)]);
+    assert_eq!(effects(&sim), [], "a script has no entries");
 }

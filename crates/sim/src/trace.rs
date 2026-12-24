@@ -9,7 +9,7 @@ use crabraft_core::{
     AppendOutcome, Body, Entry, LogIndex, Message, NodeId, Payload, Reason, Role, StopReason, Term,
 };
 use crabraft_node::{Answer, Fed, Input, RequestId};
-use crabraft_storage::{Body as RecordBody, Record};
+use crabraft_storage::{Body as RecordBody, Operation, Record};
 use twox_hash::XxHash64;
 
 use crate::schedule::{Entry as Scheduled, Fault, Shape, Target};
@@ -122,6 +122,18 @@ pub enum Event {
     },
     FirstEffect {
         entry: u64,
+    },
+    /// The process of a node ends.
+    Crash {
+        node: NodeId,
+        start: u64,
+        /// The number of the entry of the schedule, or of the crash of a script.
+        entry: u64,
+        /// The number of the operation within the start, and what it was. `None` between two
+        /// steps.
+        operation: Option<(u64, Operation)>,
+        /// A power failure, and not only a killed process.
+        power: bool,
     },
 }
 
@@ -496,6 +508,34 @@ fn put_arrival(out: &mut Vec<u8>, number: u64, copy: bool, queued: bool) {
     put_u8(out, !queued);
 }
 
+/// What follows the node of a crash. It is always the first end until a recovery can fail
+/// too, and there are no files before the log is on them.
+fn put_crash(
+    out: &mut Vec<u8>,
+    start: u64,
+    entry: u64,
+    operation: Option<(u64, Operation)>,
+    power: bool,
+) {
+    put_u64(out, start);
+    put_u64(out, entry);
+    put_u8(out, 1);
+    // 0 is between two steps.
+    let (number, kind) = operation.map_or((0, 0), |(number, kind)| {
+        let kind: u8 = match kind {
+            Operation::Write => 1,
+            Operation::Sync => 2,
+            Operation::Message => 3,
+            Operation::Answer => 4,
+        };
+        (number, kind)
+    });
+    put_u64(out, number);
+    put_u8(out, kind);
+    put_u8(out, power);
+    put_len(out, 0);
+}
+
 fn put_fate(out: &mut Vec<u8>, way: Way, arrival: Option<u64>, copy_arrival: Option<u64>) {
     let way: u8 = match way {
         Way::Cut => 1,
@@ -524,6 +564,7 @@ fn kind_of(event: &Event) -> u8 {
         Event::EntryBegins { .. } => 3,
         Event::EntryEnds { .. } => 4,
         Event::FirstEffect { .. } => 18,
+        Event::Crash { .. } => 13,
     }
 }
 
@@ -535,6 +576,10 @@ fn put_begin(out: &mut Vec<u8>, seed: u64, settings: &Settings, schedule: &[Sche
 }
 
 /// Appends the bytes of one event.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm for each kind of event, as in the table of Sim 10.2"
+)]
 pub fn encode(traced: &Traced, out: &mut Vec<u8>) {
     put_u8(out, kind_of(&traced.event));
     put_u64(out, traced.number);
@@ -634,6 +679,16 @@ pub fn encode(traced: &Traced, out: &mut Vec<u8>) {
             put_option(out, node.map(|node| node.0));
         }
         Event::EntryEnds { entry } | Event::FirstEffect { entry } => put_u64(out, *entry),
+        Event::Crash {
+            node,
+            start,
+            entry,
+            operation,
+            power,
+        } => {
+            put_u64(out, node.0);
+            put_crash(out, *start, *entry, *operation, *power);
+        }
     }
 }
 
@@ -932,6 +987,32 @@ mod tests {
         expect(begins(None), 3, &[&n(6), &[0]]);
         expect(Event::EntryEnds { entry: 6 }, 4, &[&n(6)]);
         expect(Event::FirstEffect { entry: 6 }, 18, &[&n(6)]);
+    }
+
+    /// Node, start, entry, the first end, the operation and its kind, killed or not, and no
+    /// files yet.
+    #[test]
+    fn the_bytes_of_a_crash() {
+        let crash = |operation, power| Event::Crash {
+            node: NodeId(2),
+            start: 3,
+            entry: 6,
+            operation,
+            power,
+        };
+        let head = [&n(2)[..], &n(3), &n(6), &[1]].concat();
+        let kinds = [
+            (Operation::Write, 1),
+            (Operation::Sync, 2),
+            (Operation::Message, 3),
+            (Operation::Answer, 4),
+        ];
+        for (kind, number) in kinds {
+            let fields = [&head[..], &n(9), &[number], &[1], &len(0)];
+            expect(crash(Some((9, kind)), true), 13, &fields);
+        }
+        let fields = [&head[..], &n(0), &[0], &[0], &len(0)];
+        expect(crash(None, false), 13, &fields);
     }
 
     #[test]

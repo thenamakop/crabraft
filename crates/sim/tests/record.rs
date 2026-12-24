@@ -8,7 +8,6 @@ use crabraft_sim::Sim;
 use crabraft_sim::checks::{Checked, Checker, Property, Row, Violation};
 use crabraft_sim::record::Origin;
 use crabraft_sim::report;
-use crabraft_sim::rng::entry_stream;
 use crabraft_sim::settings::{Settings, TICK};
 use crabraft_sim::trace::Event;
 use crabraft_sim::view::View;
@@ -436,9 +435,9 @@ fn a_restarted_voter_is_checked_and_passes() {
         .into_iter()
         .find(|&node| node != leader && sim.record().vote(node, term) == Some(leader))
         .unwrap();
-    sim.take_down(voter);
+    sim.crash(voter, false, 0);
     sim.run_until(sim.now() + 2 * TICK, |_| false).unwrap();
-    let ran = sim.start_again(voter, entry_stream(0, 0).0);
+    let ran = sim.start_again(voter);
     let start_row = [
         Property::OneVotePerTerm,
         Property::ElectionSafety,
@@ -456,10 +455,10 @@ fn after_a_restart_the_first_tick_comes_one_period_later() {
     let node = NodeId(1);
     let mut sim = Sim::new(0, Settings::script(1)).unwrap();
     sim.run_until(20 * TICK + 10, |_| false).unwrap();
-    sim.take_down(node);
+    sim.crash(node, false, 0);
     sim.run_until(sim.now() + 5 * TICK + 10, |_| false).unwrap();
     let (restart, before) = (sim.now(), sim.trace().events().len());
-    sim.start_again(node, entry_stream(0, 0).0).unwrap();
+    sim.start_again(node).unwrap();
     sim.run_until(restart + 3 * TICK, |_| false).unwrap();
     let tick = sim.trace().events()[before..]
         .iter()
@@ -470,7 +469,7 @@ fn after_a_restart_the_first_tick_comes_one_period_later() {
 #[test]
 fn a_node_that_is_up_cannot_be_started_again() {
     let (mut sim, leader, _) = elected(0);
-    assert!(sim.start_again(leader, 1).is_err());
+    assert!(sim.start_again(leader).is_err());
     assert!(sim.status(leader).is_some());
 }
 

@@ -25,7 +25,7 @@ use crabraft_core::{
     Stepped, StopReason, Term,
 };
 use crabraft_kv::TestMachine;
-use crabraft_storage::{Body, MemLog, Record, StorageError};
+use crabraft_storage::{Body, MemLog, Process, Record, StorageError};
 
 /// The log of a node that was never started.
 #[must_use]
@@ -251,6 +251,11 @@ impl Node {
     #[must_use]
     pub fn disk(&self) -> &MemLog {
         &self.log
+    }
+
+    /// The operations of this start, where a simulator counts the messages and answers.
+    pub fn process(&mut self) -> &mut Process {
+        self.log.process()
     }
 
     #[must_use]
