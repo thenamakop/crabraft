@@ -10,6 +10,7 @@ rust-version = "1.99"
 repository = "https://github.com/thenamakop/crabraft"
 
 [workspace.dependencies]
+rand_chacha = { version = "0.10.1", default-features = false }
 thiserror = { version = "2", default-features = false }
 
 [workspace.lints.rust]

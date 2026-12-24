@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+rand_chacha = { workspace = true }
 thiserror = { workspace = true }
 
 [lints]
