@@ -1,7 +1,12 @@
 //! The order of work around the Raft core: write, sync, send, apply, answer, advance
 //! (Raft design 7.3, Sim 3.1).
 
-use crabraft_core::{Config, ConfigError, Error, HardState, Ready, Status, StopReason};
+use std::collections::{BTreeMap, VecDeque};
+
+use crabraft_core::{
+    Config, ConfigError, Error, HardState, LogIndex, Message, NodeId, Ready, Reason, Role, Status,
+    Stepped, StopReason, Term,
+};
 use crabraft_kv::TestMachine;
 use crabraft_storage::{Body, MemLog, Record, StorageError};
 
@@ -11,10 +16,45 @@ pub fn create() -> MemLog {
     MemLog::default()
 }
 
-/// What the core answered to the input that was fed to it.
+/// Chosen by the caller and given back with the answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RequestId(pub u64);
+
+/// What waits in the queue of a node.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Input {
+    Message(Message),
+    Propose {
+        request: RequestId,
+        command: Vec<u8>,
+    },
+}
+
+/// What a client is told about its write (Raft design 11.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Applied,
+    /// The write may or may not take effect.
+    Unknown,
+    NotLeader {
+        leader: Option<NodeId>,
+    },
+    TooLarge,
+}
+
+/// Where a node's messages and answers go.
+pub trait Exit {
+    fn send(&mut self, message: Message);
+    fn answer(&mut self, request: RequestId, answer: Answer);
+}
+
+/// What the core answered to the input that was fed to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fed {
     Done,
+    Ignored(Reason),
+    NotLeader { leader: Option<NodeId> },
+    TooLarge,
     Stopped(StopReason),
 }
 
@@ -67,12 +107,26 @@ enum Stage {
     Advance,
 }
 
+/// Where the round of the loop is (Sim 3.1).
+#[derive(Clone, Copy, Debug)]
+enum Turn {
+    /// How many of the inputs that waited at the start of the round are still to be fed.
+    Inputs(usize),
+    Tick,
+    /// Every `Ready`, until the core has none left.
+    Readys,
+}
+
 #[derive(Debug)]
 pub struct Node {
     log: MemLog,
     core: crabraft_core::Node,
     machine: TestMachine,
     tick_due: bool,
+    queue: VecDeque<Input>,
+    turn: Turn,
+    /// The writes that wait, under the place that `propose` gave them.
+    waiting: BTreeMap<(LogIndex, Term), RequestId>,
     work: Option<(Ready, Stage)>,
     ended: Option<Ended>,
 }
@@ -99,6 +153,9 @@ impl Node {
                 core,
                 machine,
                 tick_due: false,
+                queue: VecDeque::new(),
+                turn: Turn::Readys,
+                waiting: BTreeMap::new(),
                 work: None,
                 ended: None,
             }),
@@ -119,15 +176,45 @@ impl Node {
         self.tick_due = true;
     }
 
-    /// Does one step of work and says which. A `Ready` in work is finished first.
-    pub fn step(&mut self) -> Step {
+    /// Puts an input into the queue. A later `step` feeds it to the core.
+    pub fn enqueue(&mut self, input: Input) {
+        self.queue.push_back(input);
+    }
+
+    /// Does one step of work and says which. A `Ready` in work is finished first. Then comes
+    /// the next part of the round: the inputs that waited when it began, the due tick, and
+    /// every `Ready` that follows.
+    pub fn step(&mut self, exit: &mut impl Exit) -> Step {
         if let Some(reason) = &self.ended {
             return Step::Ended(reason.clone());
         }
-        match self.work.take() {
-            Some((ready, stage)) => self.work_on(ready, stage),
-            None if self.tick_due => self.feed_tick(),
-            None => self.take_ready(),
+        if let Some((ready, stage)) = self.work.take() {
+            return self.work_on(ready, stage, exit);
+        }
+        loop {
+            match self.turn {
+                Turn::Inputs(0) => self.turn = Turn::Tick,
+                Turn::Inputs(left) => {
+                    self.turn = Turn::Inputs(left - 1);
+                    return self.feed_input(exit);
+                }
+                Turn::Tick => {
+                    self.turn = Turn::Readys;
+                    if self.tick_due {
+                        return self.feed_tick(exit);
+                    }
+                }
+                Turn::Readys => match self.core.ready() {
+                    Ok(Some(ready)) => {
+                        let writes = ready.hard_state.is_some() || !ready.entries.is_empty();
+                        let first = if writes { Stage::Store } else { Stage::Send };
+                        return self.work_on(ready, first, exit);
+                    }
+                    Ok(None) if self.queue.is_empty() && !self.tick_due => return Step::Idle,
+                    Ok(None) => self.turn = Turn::Inputs(self.queue.len()),
+                    Err(error) => return self.end(stop_reason(&error).into()),
+                },
+            }
         }
     }
 
@@ -146,51 +233,93 @@ impl Node {
         &self.machine
     }
 
-    fn feed_tick(&mut self) -> Step {
+    fn feed_input(&mut self, exit: &mut impl Exit) -> Step {
+        let input = self.queue.pop_front();
+        let fed = match input.expect("the round counted the inputs that wait") {
+            Input::Message(message) => match self.core.step(message) {
+                Ok(Stepped::Done) => Fed::Done,
+                Ok(Stepped::Ignored(reason)) => Fed::Ignored(reason),
+                Err(error) => return self.stopped_by(&error),
+            },
+            Input::Propose { request, command } => match self.core.propose(command) {
+                Ok((term, index)) => {
+                    self.waiting.insert((index, term), request);
+                    Fed::Done
+                }
+                // These need no Ready, so the answer leaves at once.
+                Err(Error::NotLeader { leader }) => {
+                    exit.answer(request, Answer::NotLeader { leader });
+                    Fed::NotLeader { leader }
+                }
+                Err(Error::TooLarge) => {
+                    exit.answer(request, Answer::TooLarge);
+                    Fed::TooLarge
+                }
+                Err(error) => return self.stopped_by(&error),
+            },
+        };
+        self.answer_unknown_if_not_leading(exit);
+        Step::Feed(fed)
+    }
+
+    fn feed_tick(&mut self, exit: &mut impl Exit) -> Step {
         self.tick_due = false;
-        match self.core.tick() {
-            Ok(()) => Step::Feed(Fed::Done),
-            Err(error) => {
-                let reason = stop_reason(&error);
-                self.ended = Some(reason.into());
-                Step::Feed(Fed::Stopped(reason))
+        if let Err(error) = self.core.tick() {
+            return self.stopped_by(&error);
+        }
+        self.answer_unknown_if_not_leading(exit);
+        Step::Feed(Fed::Done)
+    }
+
+    fn stopped_by(&mut self, error: &Error) -> Step {
+        let reason = stop_reason(error);
+        self.ended = Some(reason.into());
+        Step::Feed(Fed::Stopped(reason))
+    }
+
+    /// A node that no longer leads can't say what became of the writes that wait.
+    fn answer_unknown_if_not_leading(&mut self, exit: &mut impl Exit) {
+        if !self.waiting.is_empty() && self.core.status().role != Role::Leader {
+            for request in std::mem::take(&mut self.waiting).into_values() {
+                exit.answer(request, Answer::Unknown);
             }
         }
     }
 
-    fn take_ready(&mut self) -> Step {
-        match self.core.ready() {
-            Ok(None) => Step::Idle,
-            Ok(Some(ready)) => {
-                let writes = ready.hard_state.is_some() || !ready.entries.is_empty();
-                let first = if writes { Stage::Store } else { Stage::Send };
-                self.work_on(ready, first)
-            }
-            Err(error) => self.end(stop_reason(&error).into()),
-        }
-    }
-
-    fn work_on(&mut self, ready: Ready, stage: Stage) -> Step {
+    fn work_on(&mut self, mut ready: Ready, stage: Stage, exit: &mut impl Exit) -> Step {
         let (step, next) = match stage {
             Stage::Store => match self.store(&ready) {
                 Ok(()) => (Step::Store, Stage::Send),
                 // No retry: after a failed write or sync nothing is sent or applied.
                 Err(error) => return self.end(error.into()),
             },
-            Stage::Send => (Step::Send, Stage::Apply(0)),
+            Stage::Send => {
+                for message in ready.messages.drain(..) {
+                    exit.send(message);
+                }
+                (Step::Send, Stage::Apply(0))
+            }
             Stage::Apply(position) => {
                 let Some(entry) = ready.committed.get(position) else {
-                    return self.work_on(ready, Stage::Answer);
+                    return self.work_on(ready, Stage::Answer, exit);
                 };
                 self.machine.apply(entry);
                 (Step::Apply, Stage::Apply(position + 1))
             }
-            Stage::Answer => (Step::Answer, Stage::Advance),
+            Stage::Answer => {
+                for entry in &ready.committed {
+                    if let Some(request) = self.waiting.remove(&(entry.index, entry.term)) {
+                        exit.answer(request, Answer::Applied);
+                    }
+                }
+                (Step::Answer, Stage::Advance)
+            }
             Stage::Advance => {
-                return match self.core.advance() {
-                    Ok(()) => Step::Advance,
-                    Err(error) => self.end(stop_reason(&error).into()),
-                };
+                if let Err(error) = self.core.advance() {
+                    return self.end(stop_reason(&error).into());
+                }
+                self.answer_unknown_if_not_leading(exit);
+                return Step::Advance;
             }
         };
         self.work = Some((ready, next));
@@ -216,8 +345,8 @@ impl Node {
     }
 }
 
-/// The loop feeds the core only between an `advance` and the next `ready`, so the one error
-/// that can come back is that the core has stopped.
+/// The loop feeds the core only between an `advance` and the next `ready`, and `propose`'s
+/// other errors are answered where it is called. So the core has stopped.
 fn stop_reason(error: &Error) -> StopReason {
     match error {
         Error::Stopped(reason) => *reason,

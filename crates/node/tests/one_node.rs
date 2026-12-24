@@ -1,5 +1,8 @@
 //! A cluster of one node: the order of the steps, crashes and failures of the log.
 
+mod common;
+
+use common::Sink;
 use crabraft_core::{
     Config, ENTRY_OVERHEAD, HardState, LogIndex, MAX_COMMAND_BYTES, NodeId, Role, SnapshotMeta,
     StopReason, Term,
@@ -27,7 +30,7 @@ fn start(log: MemLog) -> Node {
 fn drain(node: &mut Node) -> Vec<Step> {
     let mut steps = Vec::new();
     loop {
-        let step = node.step();
+        let step = node.step(&mut Sink::default());
         let last = matches!(step, Step::Idle | Step::Ended(_));
         steps.push(step);
         if last {
@@ -40,11 +43,11 @@ fn drain(node: &mut Node) -> Vec<Step> {
 fn tick_until_election(node: &mut Node) {
     for _ in 0..20 {
         node.tick();
-        assert_eq!(node.step(), Step::Feed(Fed::Done));
+        assert_eq!(node.step(&mut Sink::default()), Step::Feed(Fed::Done));
         if node.status().role == Role::Candidate {
             return;
         }
-        assert_eq!(node.step(), Step::Idle);
+        assert_eq!(node.step(&mut Sink::default()), Step::Idle);
     }
     panic!("no election within twice the timeout");
 }
@@ -103,7 +106,7 @@ fn a_crash_before_the_vote_is_written_leaves_the_old_term() {
 fn a_crash_after_the_sync_keeps_term_and_vote() {
     let mut node = start(create());
     tick_until_election(&mut node);
-    assert_eq!(node.step(), Step::Store);
+    assert_eq!(node.step(&mut Sink::default()), Step::Store);
     let node = start(node.into_log());
     let status = node.status();
     assert_eq!(
@@ -119,7 +122,7 @@ fn log_with_an_unsynced_vote() -> MemLog {
     let mut node = start(log);
     tick_until_election(&mut node);
     assert_eq!(
-        node.step(),
+        node.step(&mut Sink::default()),
         Step::Ended(Ended::Storage(StorageError::Failed(LogOp::Sync)))
     );
     node.into_log()
@@ -159,9 +162,9 @@ fn a_failed_write_or_sync_of_the_vote_ends_the_node() {
         let mut node = start(log);
         tick_until_election(&mut node);
         let ended = Step::Ended(Ended::Storage(StorageError::Failed(op)));
-        assert_eq!(node.step(), ended);
+        assert_eq!(node.step(&mut Sink::default()), ended);
         node.tick();
-        assert_eq!(node.step(), ended);
+        assert_eq!(node.step(&mut Sink::default()), ended);
         assert_eq!(node.status().role, Role::Candidate, "{op:?}");
     }
 }
@@ -186,7 +189,7 @@ fn a_failed_write_or_sync_of_the_noop_commits_and_applies_nothing() {
                 ended.clone()
             ]
         );
-        assert_eq!(node.step(), ended);
+        assert_eq!(node.step(&mut Sink::default()), ended);
         assert_eq!(node.status().commit, LogIndex(0), "{op:?}");
         assert_eq!(node.state().applied(), LogIndex(0), "{op:?}");
     }
@@ -207,16 +210,16 @@ fn an_overflow_stops_the_node_and_stays() {
     let mut node = start(log);
     let fed = loop {
         node.tick();
-        match node.step() {
-            Step::Feed(Fed::Done) => assert_eq!(node.step(), Step::Idle),
+        match node.step(&mut Sink::default()) {
+            Step::Feed(Fed::Done) => assert_eq!(node.step(&mut Sink::default()), Step::Idle),
             step => break step,
         }
     };
     assert_eq!(fed, Step::Feed(Fed::Stopped(StopReason::Overflow)));
     let ended = Step::Ended(Ended::Core(StopReason::Overflow));
-    assert_eq!(node.step(), ended);
+    assert_eq!(node.step(&mut Sink::default()), ended);
     node.tick();
-    assert_eq!(node.step(), ended);
+    assert_eq!(node.step(&mut Sink::default()), ended);
 }
 
 #[test]
