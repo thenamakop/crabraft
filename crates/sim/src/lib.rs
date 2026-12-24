@@ -13,7 +13,7 @@ pub mod trace_file;
 pub mod view;
 
 use settings::Settings;
-pub use sim::{Failure, MAX_EVENTS, Plant, Sent, Sim};
+pub use sim::{Failure, Limit, MAX_EVENTS, MAX_TRACE_EVENTS, Plant, Sent, Sim};
 
 /// What happened in a run that did not fail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

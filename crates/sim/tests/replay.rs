@@ -4,7 +4,7 @@ use crabraft_core::NodeId;
 use crabraft_sim::checks::{Property, Row, Violation};
 use crabraft_sim::settings::{Settings, TICK};
 use crabraft_sim::sweep::{Env, Report, sweep_with};
-use crabraft_sim::{Failure, Outcome, Plant, Sim, run_into, trace_file};
+use crabraft_sim::{Failure, Limit, Outcome, Plant, Sim, run_into, trace_file};
 
 const SWEEP: Env = Env {
     seed: None,
@@ -39,7 +39,7 @@ fn assert_both_replay_lines(text: &str) {
 #[test]
 fn a_failure_prints_both_replay_lines() {
     let report = sweep_with(1, 4, &SWEEP, broken(|sim| sim.max_events = 5));
-    assert_eq!(report.failures, [(1, Failure::MaxEvents(5))]);
+    assert_eq!(report.failures, [(1, Failure::MaxEvents(Limit::Queue, 5))]);
     assert!(!report.passed());
     assert_both_replay_lines(&text(&report));
 }

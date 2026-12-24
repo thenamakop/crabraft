@@ -16,8 +16,20 @@ use crate::settings::{Refused, Settings, TICK};
 use crate::trace::{self, StartResult, Summary, Trace, Way};
 use crate::view::View;
 
-/// Reaching this number of events fails a run. Ten times the most that was seen in one run.
+/// Reaching this number of queue events fails a run. Ten times the most that was seen in one.
 pub const MAX_EVENTS: u64 = 77_970;
+/// So does this number of events in the trace: one queue event can cause any number of steps.
+/// Ten times the most that was seen in one run.
+pub const MAX_TRACE_EVENTS: u64 = 203_810;
+
+/// Which maximum of events a run reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Limit {
+    #[error("queue events")]
+    Queue,
+    #[error("trace events")]
+    Trace,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Failure {
@@ -25,8 +37,8 @@ pub enum Failure {
     Refused(#[from] Refused),
     #[error(transparent)]
     Internal(#[from] Internal),
-    #[error("the run reached the maximum of {0} events")]
-    MaxEvents(u64),
+    #[error("the run reached the maximum of {1} {0}")]
+    MaxEvents(Limit, u64),
     #[error("node {node} ended: {reason}")]
     Ended { node: u64, reason: Ended },
     #[error("node {node} did not start: {error}")]
@@ -109,6 +121,7 @@ type Filter = Box<dyn Fn(&Message) -> bool>;
 /// A cluster in virtual time.
 pub struct Sim {
     pub max_events: u64,
+    pub max_trace_events: u64,
     seed: u64,
     settings: Settings,
     now: u64,
@@ -147,6 +160,7 @@ impl Sim {
         settings.check()?;
         let mut sim = Self {
             max_events: MAX_EVENTS,
+            max_trace_events: MAX_TRACE_EVENTS,
             seed,
             now: 0,
             handled: 0,
@@ -398,7 +412,7 @@ impl Sim {
             self.now = at;
             self.handled += 1;
             if self.handled >= self.max_events {
-                return Err(Failure::MaxEvents(self.max_events));
+                return Err(Failure::MaxEvents(Limit::Queue, self.max_events));
             }
             self.go_off();
             self.handle(event)?;
@@ -476,11 +490,16 @@ impl Sim {
     /// Steps a node until it has nothing to do or starts a sync.
     fn work(&mut self, id: NodeId) -> Result<(), Failure> {
         loop {
+            let events = self.trace.events().len() as u64;
+            let limit = self.max_trace_events;
             let Some((node, busy)) = self.up(id, None) else {
                 return Ok(());
             };
             if *busy {
                 return Ok(());
+            }
+            if events >= limit {
+                return Err(Failure::MaxEvents(Limit::Trace, limit));
             }
             let mut outbox = Outbox::default();
             let waiting = node.queued();
@@ -738,8 +757,25 @@ mod tests {
         let mut sim = cluster(3);
         sim.max_events = 10;
         let result = sim.run_until(u64::MAX, |_| false);
-        assert_eq!(result, Err(Failure::MaxEvents(10)));
+        assert_eq!(result, Err(Failure::MaxEvents(Limit::Queue, 10)));
         assert_eq!(sim.handled, 10, "the tenth event is one too many");
+    }
+
+    #[test]
+    fn a_trace_limit_stops_the_steps_of_one_event() {
+        let mut sim = cluster(3);
+        sim.events.clear();
+        sim.push(0, Event::Arrive(0, vote_request()));
+        // Room for the arrival and for one step, but not for the second.
+        let limit = sim.trace().events().len() as u64 + 2;
+        sim.max_trace_events = limit;
+        let result = sim.run_until(u64::MAX, |_| false);
+        assert_eq!(result, Err(Failure::MaxEvents(Limit::Trace, limit)));
+        assert_eq!(
+            sim.handled, 1,
+            "one queue event, so the other limit is far away"
+        );
+        assert_eq!(sim.trace().events().len() as u64, limit);
     }
 
     #[test]
