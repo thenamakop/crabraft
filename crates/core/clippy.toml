@@ -1,0 +1,9 @@
+# The core never panics on purpose. These macros panic; the lints for the rest are in src/lib.rs.
+disallowed-macros = [
+    { path = "core::assert", reason = "panics; return an error" },
+    { path = "core::assert_eq", reason = "panics; return an error" },
+    { path = "core::assert_ne", reason = "panics; return an error" },
+    { path = "core::debug_assert", reason = "panics; return an error" },
+    { path = "core::debug_assert_eq", reason = "panics; return an error" },
+    { path = "core::debug_assert_ne", reason = "panics; return an error" },
+]

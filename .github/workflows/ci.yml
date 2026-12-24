@@ -29,6 +29,8 @@ jobs:
       - run: cargo nextest run --workspace --locked --profile ci
       - run: cargo test --workspace --doc --locked
       - run: cargo deny check
+      - name: Core builds without std
+        run: cargo build -p crabraft-core --target x86_64-unknown-none --locked
       - name: Core stays free of tokio
         shell: bash
         run: |
