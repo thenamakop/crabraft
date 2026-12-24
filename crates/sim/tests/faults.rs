@@ -97,6 +97,19 @@ fn arrivals(sim: &Sim, number: u64) -> Vec<(u64, bool)> {
         .collect()
 }
 
+/// Whether the node got message `number` when it arrived.
+fn queued(sim: &Sim, number: u64) -> Option<bool> {
+    let mut events = sim.trace().events().iter();
+    events.find_map(|traced| match traced.event {
+        Event::Arrive {
+            number: one,
+            queued,
+            ..
+        } if one == number => Some(queued),
+        _ => None,
+    })
+}
+
 /// The entries that have had their first effect.
 fn effects(sim: &Sim) -> Vec<u64> {
     let events = sim.trace().events().iter();
@@ -256,6 +269,7 @@ fn a_message_under_way_arrives_after_a_cut() {
     let cut = partition(0, first.at + 1, Shape::Alone, follower, 5);
     let sim = run(vec![cut], T + 5 * TICK);
     assert_eq!(arrivals(&sim, first.number), [(arrival, false)]);
+    assert_eq!(queued(&sim, first.number), Some(true));
 }
 
 #[test]
@@ -579,11 +593,7 @@ fn a_node_that_is_down_loses_it_and_a_restarted_one_gets_it() {
             sim.start_again(follower).unwrap();
         }
         sim.run_until(arrival, |_| false).unwrap();
-        let queued = sim.trace().events().iter().find_map(|t| match t.event {
-            Event::Arrive { number, queued, .. } if number == first.number => Some(queued),
-            _ => None,
-        });
-        assert_eq!(queued, Some(restart));
+        assert_eq!(queued(&sim, first.number), Some(restart));
     }
 }
 
