@@ -91,6 +91,11 @@ version = "0.1.0"
 [[package]]
 name = "crabraft-sim"
 version = "0.1.0"
+dependencies = [
+ "crabraft-core",
+ "rand_chacha",
+ "thiserror",
+]
 
 [[package]]
 name = "crabraft-storage"
