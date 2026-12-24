@@ -1,12 +1,15 @@
 //! Deterministic simulator, fault injection and invariants.
 
+pub mod checks;
 pub mod network;
+pub mod record;
 pub mod rng;
 pub mod settings;
 mod sim;
 pub mod sweep;
 pub mod trace;
 pub mod trace_file;
+pub mod view;
 
 use settings::Settings;
 pub use sim::{Failure, MAX_EVENTS, Plant, Sent, Sim};

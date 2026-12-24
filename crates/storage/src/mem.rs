@@ -56,6 +56,12 @@ impl MemLog {
     }
 
     /// Every record that a read shows, in order.
+    /// What a power failure would certainly leave.
+    #[must_use]
+    pub fn synced(&self) -> &[Record] {
+        &self.synced
+    }
+
     pub fn records(&self) -> impl Iterator<Item = &Record> {
         self.synced.iter().chain(&self.unsynced)
     }
@@ -110,6 +116,11 @@ mod tests {
         log.sync().unwrap();
         log.write(record(2)).unwrap();
         log
+    }
+
+    #[test]
+    fn the_synced_records_leave_out_the_unsynced_one() {
+        assert_eq!(log().synced(), [record(1)]);
     }
 
     #[test]

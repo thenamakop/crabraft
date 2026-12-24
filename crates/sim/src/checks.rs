@@ -1,0 +1,546 @@
+//! The checks of each step, on views only (Sim 9.2, Raft 15.2).
+
+use std::collections::BTreeMap;
+
+use crabraft_core::{
+    AppendOutcome, Body, Entry, LogIndex, Message, NodeId, Role, SnapshotMeta, Term,
+};
+
+use crate::record::{Origin, Record, Stored};
+use crate::view::View;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Property {
+    #[error("Election Safety")]
+    ElectionSafety,
+    #[error("One vote per term")]
+    OneVotePerTerm,
+    #[error("Elected by a majority")]
+    ElectedByAMajority,
+    #[error("Log Matching")]
+    LogMatching,
+    #[error("Stored state")]
+    StoredState,
+    #[error("C1")]
+    C1,
+    #[error("C4")]
+    C4,
+}
+
+/// The row of the table of Sim 9.2, or the end of the run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Row {
+    Feed,
+    Store,
+    Send,
+    Advance,
+    Start,
+    End,
+}
+
+/// A broken property.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{property} is broken at node {}: expected {expected}, found {found}", node.0)]
+pub struct Violation {
+    pub property: Property,
+    pub row: Row,
+    pub node: NodeId,
+    /// The event in the trace.
+    pub event: u64,
+    /// With index and term.
+    pub expected: String,
+    pub found: String,
+    /// Who put the expected part into the record.
+    pub recorded: Option<Origin>,
+}
+
+/// The checks that ran, or the first property that is broken.
+pub type Checked = Result<Vec<Property>, Box<Violation>>;
+
+/// The record, and the last view of each node.
+#[derive(Debug)]
+pub struct Checker {
+    members: Vec<NodeId>,
+    record: Record,
+    views: BTreeMap<NodeId, View>,
+}
+
+impl Checker {
+    #[must_use]
+    pub fn new(members: Vec<NodeId>) -> Self {
+        Self {
+            members,
+            record: Record::default(),
+            views: BTreeMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn record(&self) -> &Record {
+        &self.record
+    }
+
+    #[must_use]
+    pub fn view(&self, node: NodeId) -> Option<&View> {
+        self.views.get(&node)
+    }
+
+    /// A step that no row of the table names: the view is only kept.
+    pub fn observed(&mut self, view: View) {
+        self.views.insert(view.status.id, view);
+    }
+
+    /// The row *Feed*.
+    ///
+    /// # Errors
+    /// The first broken property.
+    pub fn fed(&mut self, view: View, event: u64) -> Checked {
+        self.after_input(view, Row::Feed, event, Vec::new())
+    }
+
+    /// The row *Store*, after the sync.
+    ///
+    /// # Errors
+    /// The first broken property.
+    pub fn stored(&mut self, view: View, event: u64) -> Checked {
+        let at = At::new(Row::Store, view.status.id, event);
+        if let Some(candidate) = view.durable.vote {
+            self.one_vote(&at, view.durable.term, candidate)?;
+            self.record_own_vote(&view, event);
+        }
+        counted_only_synced(&at, &view)?;
+        self.observed(view);
+        Ok(vec![Property::OneVotePerTerm, Property::C4])
+    }
+
+    /// The row *Send*, for one message, before it leaves.
+    ///
+    /// # Errors
+    /// The first broken property.
+    pub fn before_send(&mut self, message: &Message, event: u64) -> Checked {
+        let at = At::new(Row::Send, message.from, event);
+        let Some(view) = self.views.get(&message.from) else {
+            let expected = "a view of the sender".to_owned();
+            return Err(at.broken(Property::C1, expected, "none".to_owned()).into());
+        };
+        claims_only_synced(&at, view, message)?;
+        let mut ran = vec![Property::C1];
+        if message.body == (Body::VoteReply { granted: true }) {
+            ran.push(Property::OneVotePerTerm);
+            self.one_vote(&at, message.term, message.to)?;
+            let origin = at.origin();
+            self.record
+                .votes
+                .entry((message.from, message.term))
+                .or_insert((message.to, origin));
+        }
+        Ok(ran)
+    }
+
+    /// The row *Advance*. The view that was kept is the one from before it.
+    ///
+    /// # Errors
+    /// The first broken property.
+    pub fn advanced(&mut self, view: View, event: u64) -> Checked {
+        let id = view.status.id;
+        let mut ran = Vec::new();
+        if let Some(before) = self.views.get(&id) {
+            ran.push(Property::StoredState);
+            stored_state(&At::new(Row::Advance, id, event), before)?;
+        }
+        self.after_input(view, Row::Advance, event, ran)
+    }
+
+    /// The row *Start*.
+    ///
+    /// # Errors
+    /// The first broken property.
+    pub fn started(&mut self, view: View, event: u64) -> Checked {
+        let id = view.status.id;
+        // Nothing of the earlier start is left to compare with.
+        self.views.remove(&id);
+        self.record_own_vote(&view, event);
+        let mut ran = self.after_input(view, Row::Start, event, Vec::new())?;
+        ran.push(Property::StoredState);
+        if let Some(view) = self.views.get(&id) {
+            stored_state(&At::new(Row::Start, id, event), view)?;
+        }
+        Ok(ran)
+    }
+
+    /// The end of a run: everything once more, against the record.
+    ///
+    /// # Errors
+    /// The first broken property.
+    pub fn at_end(&self, event: u64) -> Checked {
+        for (&id, view) in &self.views {
+            let at = At::new(Row::End, id, event);
+            self.election_safety(&at, view)?;
+            if let Some(candidate) = view.durable.vote {
+                self.one_vote(&at, view.durable.term, candidate)?;
+            }
+            self.logs_match(&at, view)?;
+        }
+        Ok(vec![
+            Property::ElectionSafety,
+            Property::OneVotePerTerm,
+            Property::LogMatching,
+        ])
+    }
+
+    /// The points that the rows *Feed*, *Advance* and *Start* share (Sim 9.2).
+    fn after_input(&mut self, view: View, row: Row, event: u64, mut ran: Vec<Property>) -> Checked {
+        let at = At::new(row, view.status.id, event);
+        let before = self.views.get(&at.node);
+        let new_leader = view.status.role == Role::Leader
+            && before.is_none_or(|old| {
+                old.status.role != Role::Leader || old.status.term != view.status.term
+            });
+        self.note(&view, event);
+        ran.push(Property::ElectionSafety);
+        self.election_safety(&at, &view)?;
+        if new_leader {
+            ran.push(Property::ElectedByAMajority);
+            self.elected(&at, view.status.term)?;
+        }
+        ran.push(Property::C4);
+        counted_only_synced(&at, &view)?;
+        self.observed(view);
+        Ok(ran)
+    }
+
+    /// Puts a leader and the entries that are new in this log into the record. It compares
+    /// with the view before, and never asks the core what changed.
+    fn note(&mut self, view: &View, event: u64) {
+        let origin = Origin {
+            node: view.status.id,
+            event,
+        };
+        if view.status.role == Role::Leader {
+            self.record
+                .leaders
+                .entry(view.status.term)
+                .or_insert(origin);
+        }
+        let old = self.views.get(&view.status.id);
+        let mut previous_term = view.snapshot.term;
+        for entry in &view.entries {
+            let seen = old.is_some_and(|old| {
+                entry_at(old.snapshot, &old.entries, entry.index) == Some(entry)
+            });
+            if !seen {
+                self.record
+                    .entries
+                    .entry((entry.index, entry.term))
+                    .or_insert_with(|| Stored {
+                        payload: entry.payload.clone(),
+                        previous_term,
+                        origin,
+                    });
+            }
+            previous_term = entry.term;
+        }
+    }
+
+    /// A candidate's vote for itself counts as soon as it is durable: a cluster of one node
+    /// sends no message.
+    fn record_own_vote(&mut self, view: &View, event: u64) {
+        let id = view.status.id;
+        if view.durable.vote == Some(id) {
+            let origin = Origin { node: id, event };
+            self.record
+                .votes
+                .entry((id, view.durable.term))
+                .or_insert((id, origin));
+        }
+    }
+
+    fn election_safety(&self, at: &At, view: &View) -> Result<(), Box<Violation>> {
+        if view.status.role != Role::Leader {
+            return Ok(());
+        }
+        let term = view.status.term;
+        match self.record.leaders.get(&term) {
+            Some(first) if first.node != at.node => {
+                let expected = format!(
+                    "node {} as the leader of term {}, in the record since event {}",
+                    first.node.0, term.0, first.event
+                );
+                let found = format!(
+                    "node {} leads term {} with its log at {}",
+                    at.node.0,
+                    term.0,
+                    end_of(view)
+                );
+                let mut broken = at.broken(Property::ElectionSafety, expected, found);
+                broken.recorded = Some(*first);
+                Err(broken.into())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn one_vote(&self, at: &At, term: Term, candidate: NodeId) -> Result<(), Box<Violation>> {
+        match self.record.votes.get(&(at.node, term)) {
+            Some(&(first, origin)) if first != candidate => {
+                let expected = format!(
+                    "the vote of node {} in term {} for node {}, in the record since event {}",
+                    at.node.0, term.0, first.0, origin.event
+                );
+                let found = format!("a vote for node {} in term {}", candidate.0, term.0);
+                let mut broken = at.broken(Property::OneVotePerTerm, expected, found);
+                broken.recorded = Some(origin);
+                Err(broken.into())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn elected(&self, at: &At, term: Term) -> Result<(), Box<Violation>> {
+        let voters: Vec<(u64, u64)> = self
+            .members
+            .iter()
+            .filter_map(|&voter| {
+                let &(candidate, origin) = self.record.votes.get(&(voter, term))?;
+                (candidate == at.node).then_some((voter.0, origin.event))
+            })
+            .collect();
+        if voters.len() * 2 > self.members.len() {
+            return Ok(());
+        }
+        let expected = format!(
+            "votes of more than half of {} nodes for node {} in term {}",
+            self.members.len(),
+            at.node.0,
+            term.0
+        );
+        let found = format!("(voter, event) in the record: {voters:?}");
+        Err(at
+            .broken(Property::ElectedByAMajority, expected, found)
+            .into())
+    }
+
+    fn logs_match(&self, at: &At, view: &View) -> Result<(), Box<Violation>> {
+        let mut previous_term = view.snapshot.term;
+        for entry in &view.entries {
+            let found = format!(
+                "index {} term {} after term {}: {:?}",
+                entry.index.0, entry.term.0, previous_term.0, entry.payload
+            );
+            match self.record.entry(entry.index, entry.term) {
+                Some(stored)
+                    if stored.payload == entry.payload && stored.previous_term == previous_term => {
+                }
+                Some(stored) => {
+                    let expected = format!(
+                        "index {} term {} after term {}: {:?}, as node {} showed at event {}",
+                        entry.index.0,
+                        entry.term.0,
+                        stored.previous_term.0,
+                        stored.payload,
+                        stored.origin.node.0,
+                        stored.origin.event
+                    );
+                    let mut broken = at.broken(Property::LogMatching, expected, found);
+                    broken.recorded = Some(stored.origin);
+                    return Err(broken.into());
+                }
+                None => {
+                    let expected = "an entry that some step has shown".to_owned();
+                    return Err(at.broken(Property::LogMatching, expected, found).into());
+                }
+            }
+            previous_term = entry.term;
+        }
+        Ok(())
+    }
+}
+
+/// Where a check runs.
+struct At {
+    row: Row,
+    node: NodeId,
+    event: u64,
+}
+
+impl At {
+    fn new(row: Row, node: NodeId, event: u64) -> Self {
+        Self { row, node, event }
+    }
+
+    fn origin(&self) -> Origin {
+        Origin {
+            node: self.node,
+            event: self.event,
+        }
+    }
+
+    fn broken(&self, property: Property, expected: String, found: String) -> Violation {
+        Violation {
+            property,
+            row: self.row,
+            node: self.node,
+            event: self.event,
+            expected,
+            found,
+            recorded: None,
+        }
+    }
+}
+
+/// The last index of the log and its term, in words.
+fn end_of(view: &View) -> String {
+    let (index, term) = view
+        .entries
+        .last()
+        .map_or((view.snapshot.index, view.snapshot.term), |entry| {
+            (entry.index, entry.term)
+        });
+    format!("index {} term {}", index.0, term.0)
+}
+
+/// The entry at `index`, if it is above the snapshot position and in the log.
+fn entry_at(snapshot: SnapshotMeta, entries: &[Entry], index: LogIndex) -> Option<&Entry> {
+    let position = index.0.checked_sub(snapshot.index.0 + 1)?;
+    entries
+        .get(usize::try_from(position).ok()?)
+        .filter(|entry| entry.index == index)
+}
+
+fn term_at(snapshot: SnapshotMeta, entries: &[Entry], index: LogIndex) -> Option<Term> {
+    if index == snapshot.index {
+        return Some(snapshot.term);
+    }
+    entry_at(snapshot, entries, index).map(|entry| entry.term)
+}
+
+/// Whether the disk has the term that the log has at every index up to `last`. An index
+/// inside a snapshot counts as stored.
+fn synced_to(view: &View, last: LogIndex) -> bool {
+    let durable = &view.durable;
+    (durable.snapshot.index.0 + 1..=last.0)
+        .map(LogIndex)
+        .all(|index| {
+            let here = term_at(view.snapshot, &view.entries, index);
+            index <= view.snapshot.index
+                || (here.is_some() && here == term_at(durable.snapshot, &durable.entries, index))
+        })
+}
+
+/// C4: a node counts its own vote and its own entries only after the sync.
+fn counted_only_synced(at: &At, view: &View) -> Result<(), Box<Violation>> {
+    let status = &view.status;
+    let durable = &view.durable;
+    match status.role {
+        Role::Candidate if status.votes.contains(&status.id) => {
+            if durable.term != status.term || durable.vote != Some(status.id) {
+                let expected = format!("a synced vote for itself in term {}", status.term.0);
+                let found = format!(
+                    "term {} and vote {:?} on disk",
+                    durable.term.0, durable.vote
+                );
+                return Err(at.broken(Property::C4, expected, found).into());
+            }
+        }
+        Role::Leader => {
+            let counted = |entries: &[Entry]| -> Vec<Entry> {
+                let up_to = entries.iter().filter(|e| e.index <= status.persisted);
+                up_to.cloned().collect()
+            };
+            if counted(&view.entries) != counted(&durable.entries) {
+                let expected = format!("its log on disk up to index {}", status.persisted.0);
+                let found = format!(
+                    "{} entries on disk, {} counted",
+                    counted(&durable.entries).len(),
+                    counted(&view.entries).len()
+                );
+                return Err(at.broken(Property::C4, expected, found).into());
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Term, vote, snapshot position and log are those that recovery would find.
+fn stored_state(at: &At, view: &View) -> Result<(), Box<Violation>> {
+    let (status, durable) = (&view.status, &view.durable);
+    if status.term == durable.term
+        && status.vote == durable.vote
+        && view.snapshot == durable.snapshot
+        && view.entries == durable.entries
+    {
+        return Ok(());
+    }
+    let disk_end = durable
+        .entries
+        .last()
+        .map_or((durable.snapshot.index.0, durable.snapshot.term.0), |e| {
+            (e.index.0, e.term.0)
+        });
+    let expected = format!(
+        "term {}, vote {:?}, log at {} on disk",
+        status.term.0,
+        status.vote,
+        end_of(view)
+    );
+    let found = format!(
+        "term {}, vote {:?}, log at index {} term {}",
+        durable.term.0, durable.vote, disk_end.0, disk_end.1
+    );
+    Err(at.broken(Property::StoredState, expected, found).into())
+}
+
+/// C1: what a message claims is synced on its sender (Raft 7.3).
+fn claims_only_synced(at: &At, view: &View, message: &Message) -> Result<(), Box<Violation>> {
+    let durable = &view.durable;
+    let broken = |expected: String| {
+        let found = format!(
+            "term {}, vote {:?}, {} entries on disk when {:?} leaves",
+            durable.term.0,
+            durable.vote,
+            durable.entries.len(),
+            message.body
+        );
+        Err(at.broken(Property::C1, expected, found).into())
+    };
+    if durable.term != message.term {
+        return broken(format!("term {} on disk", message.term.0));
+    }
+    let on_disk = |index| term_at(durable.snapshot, &durable.entries, index);
+    match &message.body {
+        Body::RequestVote { .. } if durable.vote != Some(message.from) => {
+            broken("a synced vote for itself".to_owned())
+        }
+        Body::VoteReply { granted: true } if durable.vote != Some(message.to) => {
+            broken(format!("a synced vote for node {}", message.to.0))
+        }
+        Body::AppendEntries {
+            prev_index,
+            prev_term,
+            entries,
+            ..
+        } => {
+            let prefix = synced_to(view, *prev_index)
+                && (*prev_index <= durable.snapshot.index
+                    || on_disk(*prev_index) == Some(*prev_term));
+            if prefix && entries.iter().all(|e| on_disk(e.index) == Some(e.term)) {
+                return Ok(());
+            }
+            let count = entries.len();
+            let (index, term) = (prev_index.0, prev_term.0);
+            broken(format!(
+                "the log on disk up to index {index} term {term}, and the {count} entries"
+            ))
+        }
+        Body::AppendReply(AppendOutcome::Accepted { match_index, .. })
+            if !synced_to(view, *match_index) =>
+        {
+            broken(format!("the log on disk up to index {}", match_index.0))
+        }
+        Body::InstallSnapshot { index, .. } if durable.snapshot.index < *index => {
+            broken(format!("the snapshot at index {} on disk", index.0))
+        }
+        _ => Ok(()),
+    }
+}
