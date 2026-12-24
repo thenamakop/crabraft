@@ -1,28 +1,28 @@
 //! One seed gives one trace: constants, the same run twice, and what the hash sees.
 
 use crabraft_sim::settings::{Settings, TICK};
-use crabraft_sim::trace::{Traced, first_difference};
+use crabraft_sim::trace::{Event, Traced, first_difference};
 use crabraft_sim::{Sim, run_into};
 
 /// The hashes of the seeds from 0 to 15. A constant changes only in a commit that is meant to
 /// change the product, the simulator, the generator or the trace format, and says which.
 const HASHES: [u64; 16] = [
-    0xaf06_1f05_db51_3475,
-    0x74e7_984b_d0a0_7d62,
-    0x7d44_4506_f907_c207,
-    0x2c8d_db35_9bef_1118,
-    0x11e5_6269_82ce_0638,
-    0x2a44_bc0a_4c98_0f3f,
-    0xe2fb_a9bc_73d3_3ff0,
-    0x7607_9a00_e66c_d1f1,
-    0xbdaf_2d42_eadf_3f2a,
-    0x7cf2_beff_f2e3_c1e4,
-    0xc807_2267_a777_566d,
-    0xabd2_1045_a532_d96c,
-    0x5c4b_450b_36dd_7fd3,
-    0x820e_6b7d_b6dc_4488,
-    0x3408_3314_0079_b0d9,
-    0xb303_19e7_6d3d_526c,
+    0x83f0_3280_f141_503c,
+    0x94ee_a045_64aa_5aaa,
+    0x5ced_7593_c707_c6d0,
+    0x27f8_227f_6a1d_f47c,
+    0xf54d_eb1a_9b62_0dd4,
+    0x9af9_fa13_5cd4_cb24,
+    0xc5b5_cb72_19eb_571d,
+    0xa5a8_8802_04d0_38ed,
+    0xe2cb_4e2e_9139_ec33,
+    0xbb98_5427_1a67_cb75,
+    0x8d3e_bdf5_549a_c81b,
+    0x3b29_61ff_5043_2172,
+    0xdd6d_0a44_a2d2_e06b,
+    0x3e06_79dc_f65d_86cb,
+    0x94cc_87a5_ae2c_de7f,
+    0x36a0_88cb_3308_496f,
 ];
 
 fn traced(seed: u64) -> Sim {
@@ -96,4 +96,16 @@ fn other_core_seeds_give_another_hash() {
     };
     assert_eq!(play(1), play(1));
     assert_ne!(play(1), play(1000));
+}
+
+#[test]
+fn a_run_ends_its_trace_with_its_result() {
+    for (max_events, passed) in [(None, true), (Some(5), false)] {
+        let mut sim = Sim::new(0, Settings::script(3)).unwrap();
+        sim.max_events = max_events.unwrap_or(sim.max_events);
+        assert_eq!(sim.play().is_ok(), passed);
+        let (last, before) = sim.trace().events().split_last().unwrap();
+        let events = before.len() as u64;
+        assert_eq!(last.event, Event::End { passed, events });
+    }
 }

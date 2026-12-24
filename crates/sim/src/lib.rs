@@ -8,7 +8,7 @@ pub mod sweep;
 pub mod trace;
 pub mod trace_file;
 
-use settings::{Settings, TICK};
+use settings::Settings;
 pub use sim::{Failure, MAX_EVENTS, Plant, Sent, Sim};
 
 /// What happened in a run that did not fail.
@@ -34,9 +34,5 @@ pub fn run(seed: u64) -> Result<Outcome, Failure> {
 /// Why the run failed.
 pub fn run_into(seed: u64, slot: &mut Option<Sim>) -> Result<Outcome, Failure> {
     let settings = Settings::draw(seed);
-    let end = settings.faulty_ticks * TICK;
-    let sim = slot.insert(Sim::new(seed, settings)?);
-    let leader_elected = sim.run_until(end, |sim| sim.leader().is_some())?;
-    sim.run_until(end, |_| false)?;
-    Ok(Outcome { leader_elected })
+    slot.insert(Sim::new(seed, settings)?).play()
 }

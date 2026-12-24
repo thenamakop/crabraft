@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, VecDeque};
 use crabraft_core::{Config, ENTRY_OVERHEAD, MAX_COMMAND_BYTES, Message, NodeId, Role, Status};
 use crabraft_node::{Answer, Ended, Exit, Input, Node, RequestId, Step, create};
 
+use crate::Outcome;
 use crate::network::{Internal, Network};
 use crate::rng::core_seed;
 use crate::settings::{Refused, Settings, TICK};
@@ -219,8 +220,24 @@ impl Sim {
         self.planted = Some((at, plant));
     }
 
+    /// The whole run: every event up to the end of the faulty period.
+    ///
+    /// # Errors
+    /// Why the run failed.
+    pub fn play(&mut self) -> Result<Outcome, Failure> {
+        let end = self.settings.faulty_ticks * TICK;
+        let outcome =
+            self.run_until(end, |sim| sim.leader().is_some())
+                .and_then(|leader_elected| {
+                    self.run_until(end, |_| false)?;
+                    Ok(Outcome { leader_elected })
+                });
+        self.finish(outcome.is_ok());
+        outcome
+    }
+
     /// Writes the last event of the run.
-    pub fn finish(&mut self, passed: bool) {
+    fn finish(&mut self, passed: bool) {
         let events = self.trace.events().len() as u64;
         self.record(trace::Event::End { passed, events });
     }
