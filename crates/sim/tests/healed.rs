@@ -63,7 +63,16 @@ fn after_a_partition_the_cluster_has_a_common_leader_again() {
     let mut run = sim(100, entries);
     let outcome = run.play().unwrap();
     assert!(!outcome.leader_elected, "none before the healed period");
-    assert!(run.leader().is_some());
+    let leader = run.leader().unwrap();
+    let term = run.status(leader).unwrap().term;
+    for node in [1, 2, 3].map(NodeId) {
+        let status = run.status(node).unwrap();
+        assert_eq!(
+            (status.term, status.leader),
+            (term, Some(leader)),
+            "{node:?}"
+        );
+    }
     let ends = times(&run, |e| matches!(e, Event::EntryEnds { .. }));
     assert_eq!(ends, [100 * TICK, 100 * TICK]);
 }

@@ -7,7 +7,7 @@ use crabraft_core::{
     Config, ENTRY_OVERHEAD, MAX_COMMAND_BYTES, Message, NodeId, Reason, Role, Status,
 };
 use crabraft_node::{Answer, Ended, Exit, Fed, Input, Node, RequestId, Step, create};
-use crabraft_storage::{Crashed, MemLog, Operation, Planned, Process, replay};
+use crabraft_storage::{Crashed, MemLog, Operation, Planned, Process};
 
 use crate::Outcome;
 use crate::checks::{Checked, Checker, Property, Violation};
@@ -18,7 +18,7 @@ use crate::rng::{below, core_seed, entry_stream};
 use crate::schedule::{self, Entry, Fault, Invalid};
 use crate::settings::{Refused, Settings, TICK};
 use crate::trace::{self, Part, StartResult, Summary, Trace, Way};
-use crate::view::View;
+use crate::view::{View, durable_of};
 
 /// Reaching this number of queue events fails a run. Ten times the most that was seen in one.
 pub const MAX_EVENTS: u64 = 87_430;
@@ -679,7 +679,7 @@ impl Sim {
         };
         let result = StartResult::Started(summary(&node));
         // The start has synced the whole disk.
-        let view = View::of(&node, replay(node.disk().synced()));
+        let view = View::of(&node, durable_of(node.disk()));
         slot.start += 1;
         slot.node = Some(Box::new(node));
         let start = slot.start;
@@ -723,7 +723,7 @@ impl Sim {
         // `durable(n)` once more for every node, from the disk as it is now.
         let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
         for id in ids {
-            if let Some(durable) = self.disk(id).map(|disk| replay(disk.synced())) {
+            if let Some(durable) = self.disk(id).map(durable_of) {
                 self.checker.recalculated(id, durable);
             }
         }
@@ -955,7 +955,7 @@ impl Sim {
             let event = step_event(node, id, start, &step, input);
             // Only a sync changes what is durable.
             let durable = match (&step, self.checker.view(id)) {
-                (Step::Store, _) | (_, None) => replay(node.disk().synced()),
+                (Step::Store, _) | (_, None) => durable_of(node.disk()),
                 (_, Some(before)) => before.durable.clone(),
             };
             let view = View::of(node, durable);
@@ -1384,6 +1384,17 @@ mod tests {
             Err(Failure::Violation { violation, .. }) => violation.property,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_second_leader_in_the_record_is_found_at_the_end() {
+        let (mut sim, _, other, term) = led();
+        let origin = Origin {
+            node: other,
+            event: 0,
+        };
+        sim.checker.record_mut().leaders.insert(term, origin);
+        assert_eq!(broken(sim.check_all()), Property::ElectionSafety);
     }
 
     /// The core stops, and a property is broken by the same input.

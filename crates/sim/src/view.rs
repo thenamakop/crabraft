@@ -2,6 +2,7 @@
 
 use crabraft_core::{Entry, LogIndex, NodeId, Restored, Role, Round, SnapshotMeta, Status, Term};
 use crabraft_node::Node;
+use crabraft_storage::{MemLog, replay};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {
@@ -59,5 +60,34 @@ impl View {
             checksum: node.state().checksum(),
             durable,
         }
+    }
+}
+
+/// What recovery would find if the power failed now: only what is synced.
+pub(crate) fn durable_of(disk: &MemLog) -> Restored {
+    replay(disk.synced())
+}
+
+#[cfg(test)]
+mod tests {
+    use crabraft_core::HardState;
+    use crabraft_storage::{Body, Record};
+
+    use super::*;
+
+    #[test]
+    fn durable_leaves_out_what_is_only_written() {
+        let record = |term| Record {
+            hard_state: HardState {
+                term: Term(term),
+                vote: None,
+            },
+            body: Body::Entries(Vec::new()),
+        };
+        let mut log = MemLog::default();
+        log.write(record(1)).unwrap();
+        log.sync().unwrap();
+        log.write(record(2)).unwrap();
+        assert_eq!(durable_of(&log).term, Term(1));
     }
 }

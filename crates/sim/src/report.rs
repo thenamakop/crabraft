@@ -1,5 +1,7 @@
 //! The report of a broken property (Sim 9.3).
 
+use std::collections::BTreeSet;
+
 use crabraft_core::NodeId;
 
 use crate::Sim;
@@ -23,11 +25,21 @@ pub fn lines(violation: &Violation, time: u64, start: u64, sim: &Sim) -> Vec<Str
     lines.push(format!("expected: {}", violation.expected));
     lines.push(format!("found: {}", violation.found));
     lines.push(format!("settings: {:?}", sim.settings()));
-    if sim.schedule().is_empty() {
-        lines.push("schedule: no entries".to_owned());
+    // Of the schedule, only the entries that had begun can have played a part.
+    let events = sim.trace().events().iter();
+    let begun: BTreeSet<u64> = events
+        .filter_map(|traced| match traced.event {
+            Event::EntryBegins { entry, .. } => Some(entry),
+            _ => None,
+        })
+        .collect();
+    let begun = sim.schedule().iter().filter(|e| begun.contains(&e.number));
+    let listed: Vec<String> = begun.map(|entry| format!("  {entry:?}")).collect();
+    if listed.is_empty() {
+        lines.push("schedule: no entries had begun".to_owned());
     } else {
         lines.push("schedule:".to_owned());
-        lines.extend(sim.schedule().iter().map(|entry| format!("  {entry:?}")));
+        lines.extend(listed);
     }
     let other = violation
         .recorded

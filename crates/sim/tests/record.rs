@@ -8,6 +8,7 @@ use crabraft_sim::Sim;
 use crabraft_sim::checks::{Checked, Checker, Property, Row, Violation};
 use crabraft_sim::record::Origin;
 use crabraft_sim::report;
+use crabraft_sim::schedule::{self, Fault, Target};
 use crabraft_sim::settings::{Settings, TICK};
 use crabraft_sim::trace::Event;
 use crabraft_sim::view::View;
@@ -531,4 +532,61 @@ fn a_run_ends_with_the_full_check() {
         Property::LogMatching,
     ];
     assert_eq!(sim.checked_at_end(), all);
+}
+
+// One view per check call, so that no call can go unnoticed (Sim 9.2).
+
+#[test]
+fn the_row_store_checks_c4() {
+    let mut view = candidate(1, 3);
+    view.durable.vote = None;
+    view.status.votes = vec![NodeId(1)];
+    assert_eq!(broken(three().stored(view, 1)), C4);
+}
+
+#[test]
+fn the_row_send_checks_one_vote_per_term() {
+    let mut checker = three();
+    checker.stored(follower(1, 3, Some(2)), 1).unwrap();
+    checker.before_send(&granted(1, 2, 3), 2).unwrap();
+    // A second vote on disk that no step with that check has shown.
+    checker.fed(follower(1, 3, Some(3)), 3).unwrap();
+    let second = checker.before_send(&granted(1, 3, 3), 4);
+    assert_eq!(broken(second), OneVotePerTerm);
+}
+
+#[test]
+fn the_row_start_checks_stored_state() {
+    // The core came up with a later term than its disk has.
+    let mut view = follower(1, 3, None);
+    view.status.term = Term(4);
+    assert_eq!(broken(three().started(view, 1)), StoredState);
+}
+
+/// Sim 9.3, point 5.
+#[test]
+fn a_report_lists_the_entries_that_had_begun() {
+    let pause = |number, ticks| schedule::Entry {
+        number,
+        at: ticks * TICK,
+        fault: Fault::Pause {
+            target: Target::Node(NodeId(1)),
+            duration: TICK,
+        },
+    };
+    let entries = vec![pause(0, 5), pause(1, 90)];
+    let mut sim = Sim::with_schedule(1007, Settings::script(3), entries).unwrap();
+    sim.run_until(10 * TICK, |_| false).unwrap();
+    let violation = Violation {
+        property: C1,
+        row: Row::Send,
+        node: NodeId(1),
+        event: 0,
+        expected: String::new(),
+        found: String::new(),
+        recorded: None,
+    };
+    let lines = report::lines(&violation, sim.now(), 1, &sim);
+    let listed: Vec<&String> = lines.iter().filter(|l| l.starts_with("  Entry")).collect();
+    assert_eq!(listed.len(), 1, "{listed:?}");
 }
