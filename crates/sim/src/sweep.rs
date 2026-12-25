@@ -8,7 +8,7 @@ use std::sync::Once;
 use crate::counts::{self, Counts, PHASE_2};
 use crate::{Failure, Outcome, Sim, report, run_into, trace_file};
 
-/// The number of seeds of the sweep: about 30 seconds in the dev profile on the machine where it
+/// The number of seeds of the sweep: about 46 seconds in the dev profile on the machine where it
 /// was measured. Provisional until it is measured on both systems of CI.
 pub const N: u64 = 26_800;
 /// The sweep is split into this many tests, so that they use several cores.
