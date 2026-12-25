@@ -11,7 +11,7 @@ use crabraft_storage::{Crashed, MemLog, Operation, Planned, Process, replay};
 
 use crate::Outcome;
 use crate::checks::{Checked, Checker, Property, Violation};
-use crate::faults::{self, Faults};
+use crate::faults::{self, Faults, Link};
 use crate::network::{Fate, Internal, Network};
 use crate::record::Record;
 use crate::rng::{below, core_seed, entry_stream};
@@ -193,6 +193,9 @@ pub struct Sim {
     /// The crashes and the requests of a script so far.
     script_crashes: u64,
     script_requests: u64,
+    /// The links that a script has cut, and those whose messages it keeps back.
+    script_cuts: BTreeSet<Link>,
+    script_holds: BTreeSet<Link>,
 }
 
 impl Sim {
@@ -213,7 +216,7 @@ impl Sim {
         settings: Settings,
         core_seeds: impl Fn(NodeId) -> u64,
     ) -> Result<Self, Failure> {
-        Self::build(seed, settings, Vec::new(), core_seeds)
+        Self::build(seed, settings, Vec::new(), core_seeds, Vec::new())
     }
 
     /// Like `new`, with the faults of a schedule.
@@ -225,7 +228,13 @@ impl Sim {
         settings: Settings,
         schedule: Vec<Entry>,
     ) -> Result<Self, Failure> {
-        Self::build(seed, settings, schedule, |id| core_seed(seed, id))
+        Self::build(
+            seed,
+            settings,
+            schedule,
+            |id| core_seed(seed, id),
+            Vec::new(),
+        )
     }
 
     fn build(
@@ -233,6 +242,7 @@ impl Sim {
         settings: Settings,
         schedule: Vec<Entry>,
         core_seeds: impl Fn(NodeId) -> u64,
+        logs: Vec<MemLog>,
     ) -> Result<Self, Failure> {
         settings.check()?;
         schedule::check(&schedule, settings.nodes)?;
@@ -260,6 +270,8 @@ impl Sim {
             ended_by: BTreeMap::new(),
             script_crashes: 0,
             script_requests: 0,
+            script_cuts: BTreeSet::new(),
+            script_holds: BTreeSet::new(),
             settings,
         };
         let begin = trace::Event::Begin {
@@ -269,10 +281,11 @@ impl Sim {
         };
         sim.write(begin);
         let ids = (1..=sim.settings.nodes).map(NodeId);
+        let mut logs = logs.into_iter();
         for (id, first_tick) in ids.zip(sim.settings.first_ticks.clone()) {
             let slot = Slot {
                 node: None,
-                log: Some(create()),
+                log: Some(logs.next().unwrap_or_else(create)),
                 busy: false,
                 start: 0,
                 inbox: VecDeque::new(),
@@ -396,7 +409,7 @@ impl Sim {
         let leader_elected = self.run_until(healed, |sim| sim.leader().is_some())?;
         self.run_until(healed, |_| false)?;
         self.now = healed;
-        self.heal()?;
+        self.begin_healed()?;
         let limit = self.healed_limit;
         // Only moments after the beginning count, so a limit of 0 always fails.
         let stable = |sim: &Self| sim.now > healed && sim.common_leader();
@@ -423,8 +436,10 @@ impl Sim {
 
     /// The healed period begins: every entry ends, and what a fault has changed is normal
     /// again (Sim 8.3).
-    fn heal(&mut self) -> Result<(), Failure> {
+    fn begin_healed(&mut self) -> Result<(), Failure> {
         self.write(trace::Event::Part { part: Part::Healed });
+        self.script_cuts.clear();
+        self.script_holds.clear();
         let mut over: BTreeSet<u64> = self.faults.end_all().into_iter().collect();
         for node in self
             .nodes
@@ -461,7 +476,7 @@ impl Sim {
         for entry in over {
             self.write(trace::Event::EntryEnds { entry });
         }
-        self.release();
+        self.release_held();
         // Paused nodes work, then the nodes that are down start.
         let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
         ids.iter().try_for_each(|&id| self.work(id))?;
@@ -511,6 +526,35 @@ impl Sim {
             self.work(node)?;
         }
         Ok(request)
+    }
+
+    /// Starts from these logs, one for each node in the order of the ids. For scripts.
+    ///
+    /// # Errors
+    /// Refused settings, or a node that does not start.
+    pub fn with_logs(seed: u64, settings: Settings, logs: Vec<MemLog>) -> Result<Self, Failure> {
+        Self::build(seed, settings, Vec::new(), |id| core_seed(seed, id), logs)
+    }
+
+    /// From now on no message travels from `from` to `to`. A script's own cut.
+    pub fn cut(&mut self, from: NodeId, to: NodeId) {
+        self.script_cuts.insert((from, to));
+    }
+
+    /// Ends every cut of the script.
+    pub fn heal(&mut self) {
+        self.script_cuts.clear();
+    }
+
+    /// Keeps back what `from` sends to `to` from now on, until `release`.
+    pub fn hold(&mut self, from: NodeId, to: NodeId) {
+        self.script_holds.insert((from, to));
+    }
+
+    /// Sends on what the script's hold of this link has kept back.
+    pub fn release(&mut self, from: NodeId, to: NodeId) {
+        self.script_holds.remove(&(from, to));
+        self.release_held();
     }
 
     /// Puts a message into the network, as a script does. No node has sent it, so it is
@@ -833,17 +877,18 @@ impl Sim {
     fn entry_ends(&mut self, number: u64) -> Result<(), Failure> {
         self.faults.end(number);
         self.write(trace::Event::EntryEnds { entry: number });
-        self.release();
+        self.release_held();
         // A node whose pause has ended has waiting work. The others have nothing to do.
         let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
         ids.into_iter().try_for_each(|id| self.work(id))
     }
 
     /// Sends on what no hold keeps back any more, in the order in which it was held.
-    fn release(&mut self) {
+    fn release_held(&mut self) {
         for held in std::mem::take(&mut self.held) {
             let link = (held.message.from, held.message.to);
             let waits = self.faults.hold(link, true).is_some()
+                || self.script_holds.contains(&link)
                 || (!held.by_all && self.faults.hold(link, false).is_some());
             if waits {
                 self.held.push(held);
@@ -1002,7 +1047,7 @@ impl Sim {
         // The entries that have an effect on this message.
         let mut effects = self.faults.cutting(link);
         let (mut way, mut arrival, mut copy_arrival) = (Way::Cut, None, None);
-        if effects.is_empty() {
+        if effects.is_empty() && !self.script_cuts.contains(&link) {
             let dropped = self.drops.iter().position(|matches| matches(&message));
             if let Some(filter) = dropped {
                 drop(self.drops.remove(filter));
@@ -1010,9 +1055,11 @@ impl Sim {
             } else if fate.lost {
                 way = Way::Lost;
                 effects.extend(weather_entry);
-            } else if let Some(hold) = self.faults.hold(link, true) {
+            } else if let hold = self.faults.hold(link, true)
+                && (hold.is_some() || self.script_holds.contains(&link))
+            {
                 way = Way::Held;
-                effects.push(hold);
+                effects.extend(hold);
                 self.hold_back(number, &message, fate);
                 effects.extend(weather_entry.filter(|_| fate.copy.is_some()));
             } else {
