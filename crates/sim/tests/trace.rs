@@ -7,21 +7,21 @@ use crabraft_sim::{Sim, run_into};
 /// The hashes of the seeds from 0 to 15. A constant changes only in a commit that is meant to
 /// change the product, the simulator, the generator or the trace format, and says which.
 const HASHES: [u64; 16] = [
-    0x858f_39ed_6cef_f039,
-    0x050b_de98_a4f2_b98a,
-    0x7efa_5319_6257_f325,
-    0x8cea_7a26_c23c_41b8,
-    0x3f75_4a70_0cb9_9956,
-    0xaf74_9d1d_8d24_8c0f,
+    0x2841_176c_6da9_3ee1,
+    0x8162_fe2a_6486_ee91,
+    0xfa3e_6f56_8546_bd22,
+    0x6d8c_1170_4ad3_a5e4,
+    0x8b54_8adb_16e5_53cb,
+    0xc45f_d24a_15f8_e531,
     0x38d7_3fed_e4ba_ee7c,
-    0x1c52_ce01_7fa2_bd51,
-    0x47eb_e3db_8a1f_aa7a,
-    0xe07c_34ca_b28d_3238,
-    0x5a04_5e45_e9e8_f985,
-    0xf743_fe0e_2e0c_7a80,
+    0xfe06_2bca_23b2_fa55,
+    0xc51a_97d5_688e_e7da,
+    0x34d0_ece8_04ad_2ab6,
+    0x5163_a6d1_ad45_1571,
+    0x2f42_8346_5a01_0539,
     0x4402_c7d3_a21f_5fb7,
     0x42b7_91cd_d645_f0c2,
-    0x1b50_e82b_7fe0_c0ed,
+    0x54a4_fbfc_6ae5_d178,
     0xfb02_1747_8d53_7b28,
 ];
 
@@ -47,6 +47,18 @@ fn assert_same(a: &[Traced], b: &[Traced]) {
     let at = first_difference(a, b);
     let shown = at.map(|at| (a.get(at), b.get(at)));
     assert_eq!(shown, None, "the two runs differ at event {at:?}");
+}
+
+/// A run without a leader has a stable hash too, so the constants alone can't show it.
+#[test]
+fn each_constant_seed_elects_a_leader() {
+    for seed in 0..16 {
+        let mut slot = None;
+        let outcome = run_into(seed, &mut slot).unwrap();
+        assert!(outcome.leader_elected, "seed {seed}");
+        let switch = Settings::draw(seed).switch;
+        println!("seed {seed}: {switch:?}");
+    }
 }
 
 #[test]

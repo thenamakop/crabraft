@@ -14,6 +14,19 @@ fn a_seed_elects_a_leader() {
     assert!(calm(1).unwrap().leader_elected);
 }
 
+/// So a run without a leader can't hide behind a switch that no seed draws.
+#[test]
+fn the_seeds_0_to_99_draw_every_switch_mode() {
+    let switches: Vec<Vec<bool>> = (0..100).map(|seed| Settings::draw(seed).switch).collect();
+    assert!(switches.iter().any(|switch| switch.iter().all(|&on| on)));
+    assert!(switches.iter().any(|switch| switch.iter().all(|&on| !on)));
+    assert!(
+        switches
+            .iter()
+            .any(|switch| switch.contains(&true) && switch.contains(&false))
+    );
+}
+
 #[test]
 fn the_seeds_0_to_99_each_elect_a_leader() {
     let without: Vec<(u64, String)> = (0..100)

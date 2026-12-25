@@ -12,6 +12,9 @@ pub type Counts = BTreeMap<&'static str, u64>;
 
 /// What a sweep of Phase 2 promises: none of these may be 0.
 pub const PHASE_2: &[&str] = &[
+    "runs with the switch on",
+    "runs with the switch off",
+    "runs with the switch mixed",
     "elections",
     "elections without a winner",
     "leaders that stepped down",
@@ -35,17 +38,50 @@ pub const PHASE_2: &[&str] = &[
     "messages held",
 ];
 
+const RUNS: [&str; 3] = [
+    "runs with the switch on",
+    "runs with the switch off",
+    "runs with the switch mixed",
+];
+
+/// Printed beside the runs, so that the switch's effect on elections can be seen.
+const ELECTIONS: [&str; 3] = [
+    "elections with the switch on",
+    "elections with the switch off",
+    "elections with the switch mixed",
+];
+
+/// The place of a run's switches in `RUNS` and `ELECTIONS`.
+fn mode_of(switch: &[bool]) -> usize {
+    if switch.iter().all(|&on| on) {
+        0
+    } else if switch.iter().any(|&on| on) {
+        2
+    } else {
+        1
+    }
+}
+
 /// The counts of one run. A fault is counted at its first effect, never where its entry
 /// begins.
 #[must_use]
 pub fn counts(trace: &Trace) -> Counts {
-    let names = PHASE_2.iter().chain(&["commits"]);
+    let printed = ["commits"].iter().chain(&ELECTIONS);
+    let names = PHASE_2.iter().chain(printed);
     let mut counts: Counts = names.map(|&name| (name, 0)).collect();
+    let mut mode = None;
     let mut raft = Raft::default();
     let mut schedule: &[Entry] = &[];
     for traced in trace.events() {
         match &traced.event {
-            Event::Begin { schedule: all, .. } => schedule = all,
+            Event::Begin {
+                schedule: all,
+                settings,
+                ..
+            } => {
+                schedule = all;
+                mode = Some(mode_of(&settings.switch));
+            }
             Event::Start { node, result, .. } => {
                 raft.leading.remove(node);
                 if let StartResult::Started(summary) = result {
@@ -80,6 +116,10 @@ pub fn counts(trace: &Trace) -> Counts {
     }
     let without = raft.candidates.iter().map(|&(term, _)| term);
     let without: BTreeSet<u64> = without.filter(|term| !raft.won.contains(term)).collect();
+    if let Some(mode) = mode {
+        counts.insert(RUNS[mode], 1);
+        counts.insert(ELECTIONS[mode], raft.candidates.len() as u64);
+    }
     counts.insert("elections", raft.candidates.len() as u64);
     counts.insert("elections without a winner", without.len() as u64);
     counts.insert("leaders that stepped down", raft.stepped_down);
@@ -150,6 +190,7 @@ mod tests {
     use crabraft_core::{LogIndex, NodeId, Role, Term};
 
     use super::*;
+    use crate::settings::Settings;
     use crate::trace::{Event, StartResult, Summary};
 
     fn summary(role: Role, term: u64, commit: u64) -> Summary {
@@ -209,6 +250,30 @@ mod tests {
         assert_eq!(counts["elections without a winner"], 1);
         assert_eq!(counts["leaders that stepped down"], 1);
         assert_eq!(counts["commits"], 3);
+    }
+
+    #[test]
+    fn runs_and_elections_are_counted_by_the_switch() {
+        for (switch, mode) in [
+            (vec![true, true, true], "on"),
+            (vec![false, false, false], "off"),
+            (vec![true, false, true], "mixed"),
+        ] {
+            let mut settings = Settings::script(3);
+            settings.switch = switch;
+            let begin = Event::Begin {
+                seed: 1,
+                settings: Box::new(settings),
+                schedule: Vec::new(),
+            };
+            let counts = of([begin, start(1), advance(1, Role::Candidate, 1, 0)]);
+            for other in ["on", "off", "mixed"] {
+                let expected = u64::from(other == mode);
+                let runs = counts[format!("runs with the switch {other}").as_str()];
+                let elections = counts[format!("elections with the switch {other}").as_str()];
+                assert_eq!((runs, elections), (expected, expected), "{mode} {other}");
+            }
+        }
     }
 
     #[test]

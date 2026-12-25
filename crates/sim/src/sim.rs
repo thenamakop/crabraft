@@ -649,13 +649,15 @@ impl Sim {
         (delay, rate): (u64, Option<u64>),
     ) -> Result<Vec<Property>, Failure> {
         let refused = |error: String| Failure::Start { node: id.0, error };
-        // The switch and the batch limits have no effect yet.
+        let nodes = (1..).map(NodeId).zip(&self.settings.switch);
+        let switch = nodes.into_iter().any(|(node, &on)| on && node == id);
+        // The batch limits have no effect yet.
         let config = Config {
             id,
             members: (1..=self.settings.nodes).map(NodeId).collect(),
             election_ticks: self.settings.election_ticks,
             heartbeat_ticks: self.settings.heartbeat_ticks,
-            stability_checks: false,
+            stability_checks: switch,
             max_batch_bytes: MAX_COMMAND_BYTES + ENTRY_OVERHEAD,
             max_batch_entries: 1024,
         };

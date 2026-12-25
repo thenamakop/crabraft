@@ -32,6 +32,14 @@ fn cluster(first_ticks: &[u64], terms: &[u64]) -> Sim {
     Sim::with_logs(SEED, settings, logs).unwrap()
 }
 
+/// Three nodes in these terms, with `PreVote` and `CheckQuorum` where `switch` says so.
+fn switched(first_ticks: [u64; 3], terms: [u64; 3], switch: [bool; 3]) -> Sim {
+    let mut settings = Settings::script(3);
+    settings.first_ticks = first_ticks.map(|ticks| ticks * TICK).to_vec();
+    settings.switch = switch.to_vec();
+    Sim::with_logs(SEED, settings, terms.map(log).to_vec()).unwrap()
+}
+
 /// Runs until the condition holds, which it must within `ticks`.
 fn until(sim: &mut Sim, ticks: u64, what: &str, done: impl Fn(&Sim) -> bool) {
     let deadline = sim.now() + ticks * TICK;
@@ -261,4 +269,70 @@ fn a_voter_that_restarts_refuses_a_second_candidate() {
         replied(sim, 3, 2, 5, false)
     });
     assert!(!replied(&sim, 3, 2, 5, true));
+}
+
+/// X3. Node 3 has no switch, so it comes back with a higher term and asks for votes. The
+/// leader's messages still don't reach it, so that nothing else tells the leader its term.
+#[test]
+fn a_returning_node_does_not_depose_the_leader() {
+    let mut sim = switched([1, LATE, 1], [0; 3], [true, true, false]);
+    let three = NodeId(3);
+    cut_both(&mut sim, 1, 3);
+    cut_both(&mut sim, 2, 3);
+    until(
+        &mut sim,
+        200,
+        "node 1 leads and node 3 is far ahead",
+        |sim| {
+            sim.leader() == Some(NodeId(1))
+                && sim
+                    .status(three)
+                    .is_some_and(|status| status.term > Term(3))
+        },
+    );
+    let term = sim.status(NodeId(1)).unwrap().term;
+    sim.heal();
+    sim.cut(NodeId(1), three);
+    let later = sim.now() + 100 * TICK;
+    sim.run_until(later, |_| false).unwrap();
+    for node in [1, 2] {
+        assert!(
+            answers_to(&sim, node, 3).contains(&Fed::Ignored(Reason::LeaderAlive)),
+            "node {node} got no request of node 3"
+        );
+        assert_eq!(sim.status(NodeId(node)).unwrap().term, term);
+    }
+    assert_eq!(sim.leader(), Some(NodeId(1)));
+}
+
+/// X4. Node 3 is ahead and has the switch, so it only asks before it campaigns, and the
+/// others refuse while they hear their leader. The leader learns the term from the answer to
+/// its own heartbeat.
+#[test]
+fn a_node_with_a_higher_term_returns_and_the_leader_steps_down() {
+    let mut sim = switched([1, LATE, 1], [0, 0, 9], [true; 3]);
+    cut_both(&mut sim, 1, 3);
+    cut_both(&mut sim, 2, 3);
+    until(&mut sim, 40, "node 1 leads term 1", |sim| {
+        is(sim, 1, Role::Leader, 1)
+    });
+    assert!(is(&sim, 3, Role::PreCandidate, 9) || is(&sim, 3, Role::Follower, 9));
+    sim.heal();
+    until(
+        &mut sim,
+        200,
+        "a leader above term 9 that all follow",
+        |sim| {
+            sim.leader().is_some_and(|leader| {
+                let term = sim.status(leader).unwrap().term;
+                term > Term(9)
+                    && [1, 2, 3].map(NodeId).into_iter().all(|node| {
+                        sim.status(node).is_some_and(|status| {
+                            (status.term, status.leader) == (term, Some(leader))
+                        })
+                    })
+            })
+        },
+    );
+    assert_eq!(sim.record().leader(Term(1)), Some(NodeId(1)));
 }

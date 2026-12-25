@@ -101,7 +101,8 @@ fn a_schedule_without_effects_gives_0_for_every_fault() {
         (0, disk),
         (0, rate),
     ]));
-    let faults = PHASE_2.iter().skip(3);
+    // All but the three switch modes and the three counts of Raft.
+    let faults = PHASE_2.iter().skip(6);
     for name in faults {
         assert_eq!(counts[name], 0, "{name}");
     }
