@@ -1,0 +1,221 @@
+//! What really happened in a run, read from its trace (Sim 8.4). A sweep adds it up.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crabraft_core::{NodeId, Role};
+
+use crate::schedule::{Entry, Fault, Shape};
+use crate::trace::{Event, StartResult, Summary, Trace, Way};
+
+/// By name. A run lists every name, also with 0.
+pub type Counts = BTreeMap<&'static str, u64>;
+
+/// What a sweep of Phase 2 promises: none of these may be 0.
+pub const PHASE_2: &[&str] = &[
+    "elections",
+    "elections without a winner",
+    "leaders that stepped down",
+    "crash",
+    "killed",
+    "power failure",
+    "pause",
+    "slow disk",
+    "tick rate",
+    "halves",
+    "alone",
+    "majority",
+    "bridge",
+    "one way",
+    "weather",
+    "hold all",
+    "hold copies",
+    "messages cut",
+    "messages lost",
+    "messages doubled",
+    "messages held",
+];
+
+/// The counts of one run. A fault is counted at its first effect, never where its entry
+/// begins.
+#[must_use]
+pub fn counts(trace: &Trace) -> Counts {
+    let names = PHASE_2.iter().chain(&["commits"]);
+    let mut counts: Counts = names.map(|&name| (name, 0)).collect();
+    let mut raft = Raft::default();
+    let mut schedule: &[Entry] = &[];
+    for traced in trace.events() {
+        match &traced.event {
+            Event::Begin { schedule: all, .. } => schedule = all,
+            Event::Start { node, result, .. } => {
+                raft.leading.remove(node);
+                if let StartResult::Started(summary) = result {
+                    raft.see(*node, summary);
+                }
+            }
+            Event::Feed { node, summary, .. } | Event::Advance { node, summary } => {
+                raft.see(*node, summary);
+            }
+            Event::FirstEffect { entry } => {
+                let entry = schedule.iter().find(|one| one.number == *entry);
+                for name in entry.into_iter().flat_map(|entry| names_of(&entry.fault)) {
+                    *counts.entry(name).or_default() += 1;
+                }
+            }
+            Event::Send {
+                way, copy_arrival, ..
+            } => {
+                let name = match way {
+                    Way::Cut => Some("messages cut"),
+                    Way::Lost => Some("messages lost"),
+                    Way::Held => Some("messages held"),
+                    Way::OnItsWay => None,
+                };
+                let doubled = copy_arrival.map(|_| "messages doubled");
+                for name in name.into_iter().chain(doubled) {
+                    *counts.entry(name).or_default() += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    let without = raft.candidates.iter().map(|&(term, _)| term);
+    let without: BTreeSet<u64> = without.filter(|term| !raft.won.contains(term)).collect();
+    counts.insert("elections", raft.candidates.len() as u64);
+    counts.insert("elections without a winner", without.len() as u64);
+    counts.insert("leaders that stepped down", raft.stepped_down);
+    counts.insert("commits", raft.commit);
+    counts
+}
+
+/// What the summaries of a run have shown so far.
+#[derive(Default)]
+struct Raft {
+    /// By term and node.
+    candidates: BTreeSet<(u64, NodeId)>,
+    /// The terms with a leader.
+    won: BTreeSet<u64>,
+    /// The nodes that lead in their current start.
+    leading: BTreeSet<NodeId>,
+    stepped_down: u64,
+    /// The highest commit index of any node.
+    commit: u64,
+}
+
+impl Raft {
+    fn see(&mut self, node: NodeId, summary: &Summary) {
+        self.commit = self.commit.max(summary.commit.0);
+        if summary.role == Role::Candidate {
+            self.candidates.insert((summary.term.0, node));
+        }
+        if summary.role == Role::Leader {
+            self.won.insert(summary.term.0);
+            self.leading.insert(node);
+        } else if self.leading.remove(&node) {
+            self.stepped_down += 1;
+        }
+    }
+}
+
+/// The counts that one fault adds to.
+fn names_of(fault: &Fault) -> Vec<&'static str> {
+    let name = match fault {
+        Fault::Crash { power: true, .. } => return vec!["crash", "power failure"],
+        Fault::Crash { power: false, .. } => return vec!["crash", "killed"],
+        Fault::Pause { .. } => "pause",
+        Fault::SlowDisk { .. } => "slow disk",
+        Fault::TickRate { .. } => "tick rate",
+        Fault::Partition { shape, .. } => match shape {
+            Shape::Halves => "halves",
+            Shape::Alone => "alone",
+            Shape::Majority => "majority",
+            Shape::Bridge => "bridge",
+            Shape::OneWay => "one way",
+        },
+        Fault::Weather { .. } => "weather",
+        Fault::Hold { all: true, .. } => "hold all",
+        Fault::Hold { all: false, .. } => "hold copies",
+    };
+    vec![name]
+}
+
+/// Adds the counts of a run to a sum.
+pub fn add(sum: &mut Counts, run: &Counts) {
+    for (name, count) in run {
+        *sum.entry(name).or_default() += count;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crabraft_core::{LogIndex, NodeId, Role, Term};
+
+    use super::*;
+    use crate::trace::{Event, StartResult, Summary};
+
+    fn summary(role: Role, term: u64, commit: u64) -> Summary {
+        Summary {
+            role,
+            term: Term(term),
+            vote: None,
+            commit: LogIndex(commit),
+            applied: LogIndex(0),
+            persisted: LogIndex(0),
+            last: LogIndex(commit),
+        }
+    }
+
+    fn start(node: u64) -> Event {
+        Event::Start {
+            node: NodeId(node),
+            start: 1,
+            result: StartResult::Started(summary(Role::Follower, 0, 0)),
+        }
+    }
+
+    fn advance(node: u64, role: Role, term: u64, commit: u64) -> Event {
+        Event::Advance {
+            node: NodeId(node),
+            summary: summary(role, term, commit),
+        }
+    }
+
+    fn of(events: impl IntoIterator<Item = Event>) -> Counts {
+        let mut trace = Trace::default();
+        for event in events {
+            trace.push(0, event);
+        }
+        counts(&trace)
+    }
+
+    #[test]
+    fn elections_winners_and_leaders_that_step_down() {
+        let counts = of([
+            start(1),
+            start(2),
+            // Term 1 has two candidates and no leader.
+            advance(1, Role::Candidate, 1, 0),
+            advance(2, Role::Candidate, 1, 0),
+            advance(2, Role::Candidate, 1, 0),
+            // Term 2 has one candidate, which wins, commits and then follows.
+            advance(1, Role::Candidate, 2, 0),
+            advance(1, Role::Leader, 2, 3),
+            advance(1, Role::Leader, 2, 3),
+            advance(1, Role::Follower, 3, 3),
+            // A leader that ends has not stepped down.
+            advance(2, Role::Leader, 3, 2),
+            start(2),
+        ]);
+        assert_eq!(counts["elections"], 3);
+        assert_eq!(counts["elections without a winner"], 1);
+        assert_eq!(counts["leaders that stepped down"], 1);
+        assert_eq!(counts["commits"], 3);
+    }
+
+    #[test]
+    fn a_run_lists_every_promised_name() {
+        let counts = of([]);
+        for name in PHASE_2 {
+            assert_eq!(counts.get(name), Some(&0), "{name}");
+        }
+    }
+}

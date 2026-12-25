@@ -1,6 +1,7 @@
 //! Deterministic simulator, fault injection and invariants.
 
 pub mod checks;
+pub mod counts;
 pub mod faults;
 pub mod network;
 pub mod record;

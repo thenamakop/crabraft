@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Once;
 
+use crate::counts::{self, Counts, PHASE_2};
 use crate::{Failure, Outcome, Sim, report, run_into, trace_file};
 
 /// The number of seeds of the sweep: about 30 seconds in the dev profile on the machine where it
@@ -44,6 +45,10 @@ pub struct Report {
     pub expected: u64,
     pub runs: u64,
     pub with_leader: u64,
+    /// The sum over the runs.
+    pub counts: Counts,
+    /// The names whose count must not be 0.
+    pub promised: &'static [&'static str],
     pub failures: Vec<(u64, Failure)>,
     /// The full report of a failing seed that broke a property.
     pub reports: BTreeMap<u64, Vec<String>>,
@@ -61,7 +66,18 @@ impl Report {
 
     #[must_use]
     pub fn passed(&self) -> bool {
-        self.failures.is_empty() && self.runs == self.expected && !self.replay_in_ci()
+        self.failures.is_empty()
+            && self.runs == self.expected
+            && !self.replay_in_ci()
+            && self.missing().is_empty()
+    }
+
+    /// The promised counts that are 0. A replay promises nothing.
+    fn missing(&self) -> Vec<&'static str> {
+        let promised = self.promised.iter().copied();
+        promised
+            .filter(|name| self.replay.is_none() && self.counts.get(name).is_none_or(|&n| n == 0))
+            .collect()
     }
 
     /// What the sweep prints.
@@ -87,6 +103,14 @@ impl Report {
             lines.push("CRAB_SEED is set while CI is set: a sweep must run all seeds".to_owned());
         }
         if self.replay.is_none() {
+            let counts = self.counts.iter();
+            let counts: Vec<String> = counts.map(|(name, n)| format!("{name} {n}")).collect();
+            if !counts.is_empty() {
+                lines.push(format!("sweep_{part}: {}", counts.join(", ")));
+            }
+            for name in self.missing() {
+                lines.push(format!("sweep_{part}: the count of {name} is 0"));
+            }
             let (runs, with_leader) = (self.runs, self.with_leader);
             lines.push(format!(
                 "sweep_{part}: {runs} runs, {with_leader} with a leader"
@@ -146,7 +170,7 @@ fn caught(run: impl FnOnce() -> Result<Outcome, Failure>) -> Result<Outcome, Fai
 /// One part of the sweep over the seeds from 0 to `N`.
 #[must_use]
 pub fn sweep(part: u64) -> Report {
-    sweep_with(part, N, &Env::read(), run_into)
+    sweep_with(part, N, &Env::read(), PHASE_2, run_into)
 }
 
 /// The sweep with the number of seeds, the environment and the run given. With a seed in the
@@ -155,6 +179,7 @@ pub fn sweep_with(
     part: u64,
     seeds: u64,
     env: &Env,
+    promised: &'static [&'static str],
     run: impl Fn(u64, &mut Option<Sim>) -> Result<Outcome, Failure>,
 ) -> Report {
     let chosen: Vec<u64> = match env.seed {
@@ -168,12 +193,16 @@ pub fn sweep_with(
             None => (seeds + PARTS - 1 - part) / PARTS,
         },
         replay: env.seed.map(|_| *env),
+        promised,
         ..Report::default()
     };
     for seed in chosen {
         let mut sim = None;
         let result = caught(|| run(seed, &mut sim));
         report.runs += 1;
+        if let Some(sim) = &sim {
+            counts::add(&mut report.counts, &counts::counts(sim.trace()));
+        }
         match result {
             Ok(outcome) => report.with_leader += u64::from(outcome.leader_elected),
             Err(failure) => {

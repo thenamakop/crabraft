@@ -1404,7 +1404,7 @@ mod tests {
 
     #[test]
     fn too_many_messages_at_one_time_fail_the_sweep() {
-        let report = sweep_with(0, 1, &Env::default(), |seed, slot| {
+        let report = sweep_with(0, 1, &Env::default(), &[], |seed, slot| {
             let sim = slot.insert(Sim::new(seed, Settings::script(3))?);
             sim.network.places.insert((NODE, NodeId(2)), (0, PLACES));
             sim.handle(Event::Arrive(0, false, vote_request()))?;

@@ -39,7 +39,7 @@ fn assert_both_replay_lines(text: &str) {
 
 #[test]
 fn a_failure_prints_both_replay_lines() {
-    let report = sweep_with(1, 4, &SWEEP, broken(|sim| sim.max_events = 5));
+    let report = sweep_with(1, 4, &SWEEP, &[], broken(|sim| sim.max_events = 5));
     assert_eq!(report.failures, [(1, Failure::MaxEvents(Limit::Queue, 5))]);
     assert!(!report.passed());
     assert_both_replay_lines(&text(&report));
@@ -47,7 +47,7 @@ fn a_failure_prints_both_replay_lines() {
 
 #[test]
 fn a_panic_prints_both_replay_lines() {
-    let report = sweep_with(1, 4, &SWEEP, broken(|sim| sim.plant(5, Plant::Panic)));
+    let report = sweep_with(1, 4, &SWEEP, &[], broken(|sim| sim.plant(5, Plant::Panic)));
     let [(1, Failure::Panic(message))] = &report.failures[..] else {
         panic!("{:?}", report.failures);
     };
@@ -59,7 +59,13 @@ fn a_panic_prints_both_replay_lines() {
 
 #[test]
 fn a_run_that_overflows_panics() {
-    let report = sweep_with(0, 1, &SWEEP, broken(|sim| sim.plant(5, Plant::Overflow)));
+    let report = sweep_with(
+        0,
+        1,
+        &SWEEP,
+        &[],
+        broken(|sim| sim.plant(5, Plant::Overflow)),
+    );
     let [(0, Failure::Panic(message))] = &report.failures[..] else {
         panic!("no overflow check: {:?}", report.failures);
     };
@@ -68,7 +74,7 @@ fn a_run_that_overflows_panics() {
 
 #[test]
 fn refused_settings_fail_the_sweep() {
-    let report = sweep_with(0, 1, &SWEEP, |seed, slot| {
+    let report = sweep_with(0, 1, &SWEEP, &[], |seed, slot| {
         let mut settings = Settings::script(3);
         settings.election_ticks = 2;
         *slot = Some(Sim::new(seed, settings)?);
@@ -80,7 +86,7 @@ fn refused_settings_fail_the_sweep() {
 
 #[test]
 fn a_schedule_that_is_not_valid_fails_the_sweep() {
-    let report = sweep_with(0, 1, &SWEEP, |seed, slot| {
+    let report = sweep_with(0, 1, &SWEEP, &[], |seed, slot| {
         let pause = Fault::Pause {
             target: Target::Leader,
             duration: TICK,
@@ -104,7 +110,7 @@ fn any_error_of_a_run_fails_the_sweep() {
         node: 1,
         error: "artificial".to_owned(),
     };
-    let report = sweep_with(0, 8, &SWEEP, |seed, _| {
+    let report = sweep_with(0, 8, &SWEEP, &[], |seed, _| {
         if seed == 4 {
             Err(artificial.clone())
         } else {
@@ -121,7 +127,7 @@ fn any_error_of_a_run_fails_the_sweep() {
 #[test]
 fn a_part_runs_the_seeds_with_its_remainder() {
     let seen = std::cell::RefCell::new(Vec::new());
-    let report = sweep_with(2, 11, &SWEEP, |seed, _| {
+    let report = sweep_with(2, 11, &SWEEP, &[], |seed, _| {
         seen.borrow_mut().push(seed);
         Ok(Outcome {
             leader_elected: false,
@@ -146,7 +152,7 @@ fn a_part_that_skips_a_seed_fails() {
 
 #[test]
 fn the_report_counts_runs_with_a_leader() {
-    let report = sweep_with(0, 12, &SWEEP, |seed, _| {
+    let report = sweep_with(0, 12, &SWEEP, &[], |seed, _| {
         Ok(Outcome {
             leader_elected: seed != 4,
         })
@@ -163,7 +169,7 @@ fn a_replay_runs_one_seed_and_says_so() {
         ci: false,
     };
     let seen = std::cell::RefCell::new(Vec::new());
-    let report = sweep_with(0, 1000, &env, |seed, slot| {
+    let report = sweep_with(0, 1000, &env, &[], |seed, slot| {
         seen.borrow_mut().push(seed);
         run_into(seed, slot)
     });
@@ -178,7 +184,7 @@ fn a_replay_fails_in_ci() {
         seed: Some(7),
         ci: true,
     };
-    let report = sweep_with(0, 1000, &env, run_into);
+    let report = sweep_with(0, 1000, &env, &[], run_into);
     assert!(!report.passed());
     assert!(text(&report).contains("CI is set"), "{}", text(&report));
 }
@@ -189,7 +195,7 @@ fn a_replay_writes_the_trace_and_names_it() {
         seed: Some(11),
         ci: false,
     };
-    let report = sweep_with(0, 1000, &env, run_into);
+    let report = sweep_with(0, 1000, &env, &[], run_into);
     let path = report.trace_file.clone().unwrap();
     assert!(
         path.contains("/target/") || path.contains("crabraft"),
@@ -207,7 +213,7 @@ fn a_replay_writes_the_trace_and_names_it() {
 
 #[test]
 fn a_broken_property_in_the_sweep_prints_its_report() {
-    let report = sweep_with(1, 4, &SWEEP, |seed, slot| {
+    let report = sweep_with(1, 4, &SWEEP, &[], |seed, slot| {
         *slot = Some(Sim::new(seed, Settings::script(3))?);
         Err(Failure::Violation {
             violation: Box::new(Violation {
