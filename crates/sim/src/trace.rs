@@ -38,6 +38,14 @@ pub enum StartResult {
     StorageError,
 }
 
+/// The parts of a run (Sim 8.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Faulty,
+    Healed,
+    End,
+}
+
 /// What the network did with a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Way {
@@ -122,6 +130,10 @@ pub enum Event {
     },
     FirstEffect {
         entry: u64,
+    },
+    /// A part of the run begins.
+    Part {
+        part: Part,
     },
     /// The process of a node ends.
     Crash {
@@ -565,6 +577,7 @@ fn kind_of(event: &Event) -> u8 {
         Event::EntryEnds { .. } => 4,
         Event::FirstEffect { .. } => 18,
         Event::Crash { .. } => 13,
+        Event::Part { .. } => 2,
     }
 }
 
@@ -679,6 +692,14 @@ pub fn encode(traced: &Traced, out: &mut Vec<u8>) {
             put_option(out, node.map(|node| node.0));
         }
         Event::EntryEnds { entry } | Event::FirstEffect { entry } => put_u64(out, *entry),
+        Event::Part { part } => put_u8(
+            out,
+            match part {
+                Part::Faulty => 1_u8,
+                Part::Healed => 2,
+                Part::End => 3,
+            },
+        ),
         Event::Crash {
             node,
             start,
@@ -1013,6 +1034,13 @@ mod tests {
         }
         let fields = [&head[..], &n(0), &[0], &[0], &len(0)];
         expect(crash(None, false), 13, &fields);
+    }
+
+    #[test]
+    fn the_bytes_of_the_parts() {
+        for (part, number) in [(Part::Faulty, 1), (Part::Healed, 2), (Part::End, 3)] {
+            expect(Event::Part { part }, 2, &[&[number]]);
+        }
     }
 
     #[test]

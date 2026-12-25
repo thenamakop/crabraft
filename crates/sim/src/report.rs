@@ -74,6 +74,7 @@ fn node_of(event: &Event, sim: &Sim) -> Option<NodeId> {
         Event::Begin { .. }
         | Event::End { .. }
         | Event::EntryEnds { .. }
+        | Event::Part { .. }
         | Event::FirstEffect { .. } => None,
     }
 }

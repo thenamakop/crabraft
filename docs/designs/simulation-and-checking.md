@@ -458,7 +458,7 @@ Phases 2 to 4 have no key-value store. Until Phase 5, the simulator proposes uni
 
 ### 8.3 The healed period
 
-At its beginning, in this order: all entries of the schedule end, including those that still wait for an operation; held messages are delivered; all ticks get the normal period, all links the calm weather, all disks the normal sync time; a sync that is running ends after the normal sync time at the latest; nodes that are down start; clients start no new operations, but keep repeating the one they have, until it is answered or its deadline has passed.
+At its beginning, in this order: all entries of the schedule end, including those that still wait for an operation; held messages are delivered; all ticks get the normal period, all links the calm weather, all disks the normal sync time; a sync that is running ends after the normal sync time at the latest, and a waiting tick comes after one normal period at the latest; nodes that are down start; clients start no new operations, but keep repeating the one they have, until it is answered or its deadline has passed.
 
 **Settings that allow a stable leader.** A cluster without a mistake must be able to pass. So the simulator refuses settings that don't meet both of these conditions, and the run fails:
 

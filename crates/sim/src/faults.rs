@@ -169,6 +169,11 @@ impl Faults {
         self.active.retain(|(one, _)| *one != number);
     }
 
+    /// Ends every entry, and says which were active.
+    pub fn end_all(&mut self) -> Vec<u64> {
+        self.active.drain(..).map(|(number, _)| number).collect()
+    }
+
     /// What the entry that began last says, of those that `of` picks.
     fn latest<T>(&self, of: impl Fn(&Active) -> Option<T>) -> Option<(u64, T)> {
         let mut newest_first = self.active.iter().rev();

@@ -61,6 +61,12 @@ impl Process {
         plan.done
     }
 
+    /// Forgets the waiting crashes and gives their tags.
+    pub fn drop_plans(&mut self) -> Vec<u64> {
+        let plans = std::mem::take(&mut self.plans);
+        plans.into_values().map(|planned| planned.tag).collect()
+    }
+
     #[must_use]
     pub fn crashed(&self) -> Option<Crashed> {
         self.crashed

@@ -1,7 +1,7 @@
 //! The loop of the simulator: events in the order of virtual time, and the nodes they reach
 //! (Sim 4.1, 4.2).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crabraft_core::{Config, ENTRY_OVERHEAD, MAX_COMMAND_BYTES, Message, NodeId, Role, Status};
 use crabraft_node::{Answer, Ended, Exit, Input, Node, RequestId, Step, create};
@@ -15,7 +15,7 @@ use crate::record::Record;
 use crate::rng::{below, core_seed, entry_stream};
 use crate::schedule::{self, Entry, Fault, Invalid};
 use crate::settings::{Refused, Settings, TICK};
-use crate::trace::{self, StartResult, Summary, Trace, Way};
+use crate::trace::{self, Part, StartResult, Summary, Trace, Way};
 use crate::view::View;
 
 /// Reaching this number of queue events fails a run. Ten times the most that was seen in one.
@@ -43,6 +43,8 @@ pub enum Failure {
     Schedule(#[from] Invalid),
     #[error("the run reached the maximum of {1} {0}")]
     MaxEvents(Limit, u64),
+    #[error("no common leader within {limit} units of the healed period")]
+    NoLeader { limit: u64 },
     #[error("node {node} ended: {reason}")]
     Ended { node: u64, reason: Ended },
     #[error("node {node} did not start: {error}")]
@@ -159,6 +161,8 @@ type Filter = Box<dyn Fn(&Message) -> bool>;
 pub struct Sim {
     pub max_events: u64,
     pub max_trace_events: u64,
+    /// The units of the healed period within which the demand of the phase must be met.
+    pub healed_limit: u64,
     seed: u64,
     settings: Settings,
     now: u64,
@@ -231,6 +235,7 @@ impl Sim {
         let mut sim = Self {
             max_events: MAX_EVENTS,
             max_trace_events: MAX_TRACE_EVENTS,
+            healed_limit: 20 * settings.election_ticks * TICK,
             seed,
             now: 0,
             handled: 0,
@@ -271,6 +276,7 @@ impl Sim {
             sim.nodes.insert(id, slot);
             sim.start_node(id, core_seeds(id), (first_tick, None))?;
         }
+        sim.write(trace::Event::Part { part: Part::Faulty });
         for place in 0..sim.schedule.len() {
             sim.push(sim.schedule[place].at, Event::EntryBegins(place));
         }
@@ -371,21 +377,96 @@ impl Sim {
         self.planted = Some((at, plant));
     }
 
-    /// The whole run: every event up to the end of the faulty period.
+    /// The whole run: the faulty period, the healed period and the end (Sim 8.1).
     ///
     /// # Errors
     /// Why the run failed.
     pub fn play(&mut self) -> Result<Outcome, Failure> {
-        let end = self.settings.faulty_ticks * TICK;
-        let outcome =
-            self.run_until(end, |sim| sim.leader().is_some())
-                .and_then(|leader_elected| {
-                    self.run_until(end, |_| false)?;
-                    self.check_all()?;
-                    Ok(Outcome { leader_elected })
-                });
+        let outcome = self.parts();
         self.finish(outcome.is_ok());
         outcome
+    }
+
+    fn parts(&mut self) -> Result<Outcome, Failure> {
+        let healed = self.settings.faulty_ticks * TICK;
+        let leader_elected = self.run_until(healed, |sim| sim.leader().is_some())?;
+        self.run_until(healed, |_| false)?;
+        self.now = healed;
+        self.heal()?;
+        let limit = self.healed_limit;
+        // Only moments after the beginning count, so a limit of 0 always fails.
+        let stable = |sim: &Self| sim.now > healed && sim.common_leader();
+        if !self.run_until(healed + limit, stable)? {
+            return Err(Failure::NoLeader { limit });
+        }
+        self.write(trace::Event::Part { part: Part::End });
+        self.check_all()?;
+        Ok(Outcome { leader_elected })
+    }
+
+    /// One node leads, and all others follow it in the same term.
+    fn common_leader(&self) -> bool {
+        let leader = self.leader().and_then(|id| self.status(id));
+        leader.is_some_and(|leader| {
+            self.nodes.keys().all(|&id| {
+                self.status(id).is_some_and(|node| {
+                    let follows = node.role == Role::Follower && node.leader == Some(leader.id);
+                    node.id == leader.id || (follows && node.term == leader.term)
+                })
+            })
+        })
+    }
+
+    /// The healed period begins: every entry ends, and what a fault has changed is normal
+    /// again (Sim 8.3).
+    fn heal(&mut self) -> Result<(), Failure> {
+        self.write(trace::Event::Part { part: Part::Healed });
+        let mut over: BTreeSet<u64> = self.faults.end_all().into_iter().collect();
+        for node in self
+            .nodes
+            .values_mut()
+            .filter_map(|slot| slot.node.as_mut())
+        {
+            for crash in node.process().drop_plans() {
+                let downfall = self.downfalls.remove(&crash);
+                // A crash of a script is no entry of the schedule.
+                if downfall.is_some_and(|downfall| downfall.restart_after.is_some()) {
+                    over.insert(crash);
+                }
+            }
+        }
+        // What waits comes after one normal period or sync at the latest.
+        let tick = self.now + TICK;
+        let sync = self.now + self.settings.sync_time;
+        for ((at, number), event) in std::mem::take(&mut self.events) {
+            let (at, event) = match event {
+                Event::EntryBegins(_) | Event::EntryEnds(_) => continue,
+                Event::Restart { entry, .. } => {
+                    over.insert(entry);
+                    continue;
+                }
+                Event::Tick { node, start, .. } if at > tick => {
+                    let rate = None;
+                    (tick, Event::Tick { node, start, rate })
+                }
+                Event::SyncOver { .. } if at > sync => (sync, event),
+                event => (at, event),
+            };
+            self.events.insert((at, number), event);
+        }
+        for entry in over {
+            self.write(trace::Event::EntryEnds { entry });
+        }
+        self.release();
+        // Paused nodes work, then the nodes that are down start.
+        let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
+        ids.iter().try_for_each(|&id| self.work(id))?;
+        for id in ids {
+            if self.status(id).is_none() {
+                self.start_again(id)?;
+            }
+        }
+        Ok(())
     }
 
     /// Writes the last event of the run.
@@ -1181,16 +1262,17 @@ mod tests {
         let events = sim.trace().events();
         let names: Vec<String> = events.iter().map(|traced| name(&traced.event)).collect();
         let expected = [
-            "Begin", "Start", "Start", "Start", "Arrive", "Feed", "Store", "Send", "Advance",
+            "Begin", "Start", "Start", "Start", "Part", "Arrive", "Feed", "Store", "Send",
+            "Advance",
         ];
         assert_eq!(names, expected);
-        let trace::Event::Feed { input, summary, .. } = &events[5].event else {
-            panic!("{:?}", events[5]);
+        let trace::Event::Feed { input, summary, .. } = &events[6].event else {
+            panic!("{:?}", events[6]);
         };
         assert_eq!(*input, Some(Input::Message(vote_request())));
         assert_eq!(summary.term, Term(5));
-        let trace::Event::Store { sequence, .. } = events[6].event else {
-            panic!("{:?}", events[6]);
+        let trace::Event::Store { sequence, .. } = events[7].event else {
+            panic!("{:?}", events[7]);
         };
         assert_eq!(sequence, 1);
     }
