@@ -17,7 +17,6 @@ pub struct Message {
     pub body: Body,
 }
 
-/// The two messages of `PreVote` come with the switch that sends them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Body {
     RequestVote {
@@ -41,6 +40,17 @@ pub enum Body {
     },
     /// The answer to `AppendEntries` and `InstallSnapshot`.
     AppendReply(AppendOutcome),
+    /// Asks whether a vote would be granted, without changing a term.
+    PreVote {
+        /// The sender's term plus one.
+        proposed_term: Term,
+        last_index: LogIndex,
+        last_term: Term,
+    },
+    PreVoteReply {
+        proposed_term: Term,
+        granted: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

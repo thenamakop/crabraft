@@ -42,6 +42,9 @@ enum Kind {
     Accepted(Num, Num),
     Rejected(Num, Num, Num),
     StaleTerm,
+    /// The proposed term, `last_index` and `last_term`.
+    PreVote(Num, Num, Num),
+    PreVoteReply(Num, bool),
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +81,8 @@ fn kind() -> impl Strategy<Value = Kind> {
         2 => (num(), num()).prop_map(|(a, b)| Kind::Accepted(a, b)),
         1 => (num(), num(), num()).prop_map(|(a, b, c)| Kind::Rejected(a, b, c)),
         1 => Just(Kind::StaleTerm),
+        3 => (num(), num(), num()).prop_map(|(a, b, c)| Kind::PreVote(a, b, c)),
+        4 => (num(), any::<bool>()).prop_map(|(a, b)| Kind::PreVoteReply(a, b)),
     ]
 }
 
@@ -149,6 +154,16 @@ fn message(node: &Node, from: u64, to: u64, term: Num, body: &Kind) -> Message {
             round: Round(c.at(round)),
         }),
         Kind::StaleTerm => Body::AppendReply(AppendOutcome::StaleTerm),
+        // Around the term after ours, which is what a correct sender proposes.
+        Kind::PreVote(a, b, c) => Body::PreVote {
+            proposed_term: Term(a.at(term.saturating_add(1))),
+            last_index: index(*b),
+            last_term: Term(c.at(last_term)),
+        },
+        Kind::PreVoteReply(a, granted) => Body::PreVoteReply {
+            proposed_term: Term(a.at(status.term.0.saturating_add(1))),
+            granted: *granted,
+        },
     };
     Message {
         from: NodeId(from),
@@ -160,14 +175,20 @@ fn message(node: &Node, from: u64, to: u64, term: Num, body: &Kind) -> Message {
 
 type Counts = BTreeMap<&'static str, u64>;
 
-fn run(members: u64, seed: u64, ops: &[Op], counts: &RefCell<Counts>) -> Result<(), TestCaseError> {
+fn run(
+    members: u64,
+    switch: bool,
+    seed: u64,
+    ops: &[Op],
+    counts: &RefCell<Counts>,
+) -> Result<(), TestCaseError> {
     let count = |name| *counts.borrow_mut().entry(name).or_insert(0) += 1;
     let config = Config {
         id: NodeId(1),
         members: (1..=members).map(NodeId).collect(),
         election_ticks: 10,
         heartbeat_ticks: 1,
-        stability_checks: false,
+        stability_checks: switch,
         max_batch_bytes: MAX_COMMAND_BYTES + ENTRY_OVERHEAD,
         max_batch_entries: 1024,
     };
@@ -195,6 +216,7 @@ fn run(members: u64, seed: u64, ops: &[Op], counts: &RefCell<Counts>) -> Result<
                         count(match reason {
                             Reason::Malformed => "malformed",
                             Reason::Impossible => "impossible",
+                            Reason::LeaderAlive => "leader alive",
                             _ => "ignored",
                         });
                         let after = node.status();
@@ -219,6 +241,7 @@ fn run(members: u64, seed: u64, ops: &[Op], counts: &RefCell<Counts>) -> Result<
         }
         count(match node.status().role {
             Role::Follower => "follower",
+            Role::PreCandidate => "pre-candidate",
             Role::Candidate => "candidate",
             Role::Leader => "leader",
         });
@@ -238,12 +261,13 @@ fn random_calls_and_messages_never_panic() {
     let counts = RefCell::new(Counts::new());
     let case = (
         prop_oneof![Just(3u64), Just(5u64)],
+        any::<bool>(),
         any::<u64>(),
         vec(op(), 1..80),
     );
     runner
-        .run(&case, |(members, seed, ops)| {
-            run(members, seed, &ops, &counts)
+        .run(&case, |(members, switch, seed, ops)| {
+            run(members, switch, seed, &ops, &counts)
         })
         .unwrap();
     let counts = counts.into_inner();
@@ -251,12 +275,14 @@ fn random_calls_and_messages_never_panic() {
     for name in [
         "cases",
         "follower",
+        "pre-candidate",
         "candidate",
         "leader",
         "done",
         "malformed",
         "impossible",
         "ignored",
+        "leader alive",
         "stopped",
     ] {
         assert!(

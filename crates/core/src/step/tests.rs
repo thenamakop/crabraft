@@ -886,3 +886,331 @@ fn timer_a_repeated_vote_does_not_reset_it() {
     node.step(msg(2, 1, request_vote(0, 0))).unwrap();
     assert_eq!(node.status().elapsed, 5);
 }
+
+// PreVote and CheckQuorum, behind one switch (Raft design 6.1, 8.1, 8.4).
+
+fn pre_vote(proposed: u64, last_index: u64, last_term: u64) -> Body {
+    Body::PreVote {
+        proposed_term: Term(proposed),
+        last_index: LogIndex(last_index),
+        last_term: Term(last_term),
+    }
+}
+
+fn pre_reply(proposed: u64, granted: bool) -> Body {
+    Body::PreVoteReply {
+        proposed_term: Term(proposed),
+        granted,
+    }
+}
+
+/// Node 1 of three with the switch on.
+fn switched(term: u64, entries: &[(u64, u64)]) -> Node {
+    let restored = Restored {
+        term: Term(term),
+        entries: entries.iter().map(|&(i, t)| entry(i, t)).collect(),
+        ..Restored::default()
+    };
+    let mut config = config(3);
+    config.stability_checks = true;
+    Node::new(config, restored, 1).unwrap()
+}
+
+fn tick_until(node: &mut Node, role: Role) {
+    for _ in 0..40 {
+        if node.status().role == role {
+            return;
+        }
+        node.tick().unwrap();
+    }
+    panic!("never {role:?}: {:?}", node.status());
+}
+
+/// A pre-candidate of term 3 whose requests have left.
+fn pre_candidate() -> Node {
+    let mut node = switched(3, &[]);
+    tick_until(&mut node, Role::PreCandidate);
+    sent(&mut node);
+    node
+}
+
+/// The leader of term 1 with the switch on.
+fn switched_leader() -> Node {
+    let mut node = switched(0, &[]);
+    tick_until(&mut node, Role::PreCandidate);
+    node.step(msg(2, 0, pre_reply(1, true))).unwrap();
+    finish(&mut node);
+    node.step(msg(2, 1, granted())).unwrap();
+    finish(&mut node);
+    assert_eq!(node.status().role, Role::Leader);
+    node
+}
+
+/// Term, vote, the ticks since the timer was reset, and the timeout.
+fn timer(node: &Node) -> (Term, Option<NodeId>, u64, u64) {
+    let status = node.status();
+    (status.term, status.vote, status.elapsed, status.timeout)
+}
+
+#[test]
+fn a_pre_vote_changes_nothing() {
+    let mut node = switched(1, &[]);
+    node.tick().unwrap();
+    let before = timer(&node);
+    assert_eq!(node.step(msg(2, 1, pre_vote(2, 0, 0))), Ok(Stepped::Done));
+    assert_eq!(timer(&node), before);
+    assert_eq!(reply(&mut node), (2, 1, pre_reply(2, true)));
+}
+
+#[test]
+fn every_reason_to_grant_or_refuse_a_pre_vote() {
+    fn answer(node: &mut Node, term: u64, body: Body) -> (u64, u64, Body) {
+        node.step(msg(2, term, body)).unwrap();
+        reply(node)
+    }
+    // The proposed term is not higher than ours.
+    let mut node = switched(3, &[]);
+    assert_eq!(
+        answer(&mut node, 2, pre_vote(3, 0, 0)),
+        (2, 3, pre_reply(3, false))
+    );
+    // The sender's log is less up to date.
+    let mut node = switched(3, &[(1, 2)]);
+    assert_eq!(
+        answer(&mut node, 3, pre_vote(4, 1, 1)),
+        (2, 3, pre_reply(4, false))
+    );
+    // We lead.
+    let mut node = switched_leader();
+    sent(&mut node);
+    assert_eq!(
+        answer(&mut node, 1, pre_vote(2, 9, 1)),
+        (2, 1, pre_reply(2, false))
+    );
+    // We heard from a leader within E ticks, and no longer after that.
+    let mut node = switched(3, &[]);
+    node.step(msg(3, 3, heartbeat())).unwrap();
+    sent(&mut node);
+    assert_eq!(
+        answer(&mut node, 3, pre_vote(4, 0, 0)),
+        (2, 3, pre_reply(4, false))
+    );
+    tick(&mut node, 10);
+    sent(&mut node);
+    assert_eq!(node.status().leader, Some(NodeId(3)), "still known");
+    assert_eq!(
+        answer(&mut node, 3, pre_vote(4, 0, 0)),
+        (2, 3, pre_reply(4, true))
+    );
+}
+
+#[test]
+fn a_pre_vote_is_answered_whatever_the_switch_says() {
+    let mut node = follower(1, &[]);
+    node.step(msg(2, 1, pre_vote(2, 0, 0))).unwrap();
+    assert_eq!(reply(&mut node), (2, 1, pre_reply(2, true)));
+    // Before the first election the term is 0.
+    let mut node = follower(0, &[]);
+    node.step(msg(2, 0, pre_vote(1, 0, 0))).unwrap();
+    assert_eq!(reply(&mut node), (2, 0, pre_reply(1, true)));
+}
+
+#[test]
+fn a_timeout_with_the_switch_on_asks_first() {
+    let mut node = switched(3, &[(1, 2)]);
+    tick_until(&mut node, Role::PreCandidate);
+    let status = node.status();
+    assert_eq!((status.term, status.vote), (Term(3), None));
+    assert_eq!(status.votes, [NodeId(1)]);
+    let messages = sent(&mut node);
+    let bodies: Vec<(u64, u64, Body)> = messages
+        .into_iter()
+        .map(|m| (m.to.0, m.term.0, m.body))
+        .collect();
+    assert_eq!(
+        bodies,
+        [(2, 3, pre_vote(4, 1, 2)), (3, 3, pre_vote(4, 1, 2))]
+    );
+    // The next timeout asks again, in the same term.
+    tick(&mut node, status.timeout);
+    assert_eq!(node.status().role, Role::PreCandidate);
+    assert_eq!(sent(&mut node).len(), 2);
+}
+
+#[test]
+fn one_node_with_the_switch_on_asks_nobody() {
+    let mut config = config(1);
+    config.stability_checks = true;
+    let mut node = Node::new(config, Restored::default(), 1).unwrap();
+    tick_until(&mut node, Role::Candidate);
+    finish(&mut node);
+    assert_eq!(node.status().role, Role::Leader);
+}
+
+#[test]
+fn a_majority_of_pre_votes_without_votes_gives_no_leader() {
+    let mut node = pre_candidate();
+    node.step(msg(2, 3, pre_reply(4, true))).unwrap();
+    assert_eq!(node.status().role, Role::Candidate);
+    assert_eq!(node.status().term, Term(4));
+    finish(&mut node);
+    // A second pre-vote, from a node that is behind, is no vote.
+    ignored(&mut node, msg(3, 3, pre_reply(4, true)), Reason::NotWaiting);
+    assert_eq!(node.status().role, Role::Candidate);
+    assert_eq!(node.status().votes, [NodeId(1)]);
+}
+
+#[test]
+fn a_pre_vote_counts_only_if_granted_for_the_next_term() {
+    let mut node = pre_candidate();
+    node.step(msg(2, 3, pre_reply(4, false))).unwrap();
+    ignored(&mut node, msg(2, 3, pre_reply(5, true)), Reason::NotWaiting);
+    assert_eq!(node.status().role, Role::PreCandidate);
+    assert_eq!(node.status().votes, [NodeId(1)]);
+}
+
+#[test]
+fn a_vote_or_a_heartbeat_makes_a_pre_candidate_a_follower() {
+    let mut node = pre_candidate();
+    node.step(msg(2, 3, request_vote(0, 0))).unwrap();
+    let status = node.status();
+    assert_eq!(
+        (status.role, status.vote, status.votes),
+        (Role::Follower, Some(NodeId(2)), vec![])
+    );
+    let mut node = pre_candidate();
+    node.step(msg(2, 3, heartbeat())).unwrap();
+    assert_eq!(node.status().role, Role::Follower);
+    assert_eq!(node.status().leader, Some(NodeId(2)));
+}
+
+#[test]
+fn row_2_a_pre_vote_is_answered_before_the_term_rules() {
+    // A lower term is not refused as stale, and a higher one is not taken.
+    let mut node = switched(3, &[]);
+    node.step(msg(2, 1, pre_vote(2, 0, 0))).unwrap();
+    assert_eq!(reply(&mut node), (2, 3, pre_reply(2, false)));
+    node.step(msg(2, 8, pre_vote(9, 0, 0))).unwrap();
+    assert_eq!(node.status().term, Term(3));
+    assert_eq!(reply(&mut node), (2, 3, pre_reply(9, true)));
+}
+
+#[test]
+fn row_3_a_pre_vote_reply_of_a_lower_term_counts_only_as_one() {
+    let mut node = pre_candidate();
+    node.step(msg(2, 1, pre_reply(4, true))).unwrap();
+    assert_eq!(node.status().role, Role::Candidate);
+    assert_eq!(node.status().term, Term(4));
+    // One of a higher term is taken as any message of a higher term.
+    let mut node = pre_candidate();
+    node.step(msg(2, 7, pre_reply(4, false))).unwrap();
+    assert_eq!(
+        (node.status().role, node.status().term),
+        (Role::Follower, Term(7))
+    );
+}
+
+#[test]
+fn row_4_a_vote_request_is_ignored_while_a_leader_is_heard() {
+    let mut node = switched(3, &[]);
+    node.step(msg(3, 3, heartbeat())).unwrap();
+    sent(&mut node);
+    ignored(
+        &mut node,
+        msg(2, 4, request_vote(0, 0)),
+        Reason::LeaderAlive,
+    );
+    let mut node = switched_leader();
+    sent(&mut node);
+    ignored(
+        &mut node,
+        msg(2, 2, request_vote(9, 1)),
+        Reason::LeaderAlive,
+    );
+    // Without the switch the higher term counts.
+    let mut node = follower(3, &[]);
+    node.step(msg(3, 3, heartbeat())).unwrap();
+    sent(&mut node);
+    node.step(msg(2, 4, request_vote(0, 0))).unwrap();
+    assert_eq!(node.status().term, Term(4));
+}
+
+#[test]
+fn malformed_pre_votes() {
+    let mut node = switched(3, &[]);
+    for body in [
+        pre_vote(5, 0, 0),
+        pre_vote(4, 1, 0),
+        pre_vote(4, 0, 1),
+        pre_vote(4, 1, 4),
+        pre_vote(4, ABOVE, 1),
+    ] {
+        ignored(&mut node, msg(2, 3, body), Reason::Malformed);
+    }
+    ignored(
+        &mut node,
+        msg(2, ABOVE, pre_vote(ABOVE + 1, 0, 0)),
+        Reason::Malformed,
+    );
+    for body in [
+        pre_reply(0, false),
+        pre_reply(3, true),
+        pre_reply(ABOVE, false),
+    ] {
+        ignored(&mut node, msg(2, 3, body), Reason::Malformed);
+    }
+}
+
+#[test]
+fn a_cut_off_leader_is_a_follower_within_2e_ticks() {
+    let mut node = switched_leader();
+    sent(&mut node);
+    node.step(msg(2, 1, accepted(1, 1))).unwrap();
+    // E is 10. The answer counts for the first check, and none counts for the second.
+    for _ in 0..19 {
+        node.tick().unwrap();
+        sent(&mut node);
+        assert_eq!(node.status().role, Role::Leader);
+    }
+    node.tick().unwrap();
+    let status = node.status();
+    assert_eq!(
+        (status.role, status.term, status.leader, status.vote),
+        (Role::Follower, Term(1), None, Some(NodeId(1)))
+    );
+}
+
+#[test]
+fn a_leader_with_only_rejections_stays() {
+    let mut node = switched_leader();
+    sent(&mut node);
+    for _ in 0..40 {
+        node.tick().unwrap();
+        sent(&mut node);
+        let round = node.status().round.0;
+        node.step(msg(2, 1, rejected(0, 1, round))).unwrap();
+        sent(&mut node);
+    }
+    assert_eq!(node.status().role, Role::Leader);
+}
+
+#[test]
+fn a_pre_vote_resets_the_timer() {
+    let mut node = switched(3, &[]);
+    tick_until(&mut node, Role::PreCandidate);
+    assert_eq!(node.status().elapsed, 0);
+}
+
+#[test]
+fn a_check_quorum_check_resets_the_timer() {
+    let mut node = switched_leader();
+    sent(&mut node);
+    node.step(msg(2, 1, accepted(1, 1))).unwrap();
+    for elapsed in 1..10 {
+        node.tick().unwrap();
+        assert_eq!(node.status().elapsed, elapsed);
+        sent(&mut node);
+    }
+    node.tick().unwrap();
+    assert_eq!(node.status().elapsed, 0);
+}

@@ -188,6 +188,7 @@ fn put_summary(out: &mut Vec<u8>, summary: &Summary) {
         Role::Follower => 0,
         Role::Candidate => 1,
         Role::Leader => 2,
+        Role::PreCandidate => 3,
     };
     put_u8(out, role);
     put_u64(out, summary.term.0);
@@ -221,6 +222,8 @@ fn put_message(out: &mut Vec<u8>, message: &Message) {
         Body::AppendEntries { .. } => 3,
         Body::InstallSnapshot { .. } => 4,
         Body::AppendReply(_) => 5,
+        Body::PreVote { .. } => 6,
+        Body::PreVoteReply { .. } => 7,
     };
     put_u8(out, kind);
     put_u64(out, message.from.0);
@@ -273,6 +276,22 @@ fn put_message(out: &mut Vec<u8>, message: &Message) {
             put_u64(out, round.0);
         }
         Body::AppendReply(AppendOutcome::StaleTerm) => put_u8(out, 3),
+        Body::PreVote {
+            proposed_term,
+            last_index,
+            last_term,
+        } => {
+            put_u64(out, proposed_term.0);
+            put_u64(out, last_index.0);
+            put_u64(out, last_term.0);
+        }
+        Body::PreVoteReply {
+            proposed_term,
+            granted,
+        } => {
+            put_u64(out, proposed_term.0);
+            put_u8(out, *granted);
+        }
     }
 }
 
@@ -285,6 +304,7 @@ fn result_of(fed: Fed) -> u8 {
         Fed::Ignored(Reason::Impossible) => 4,
         Fed::Ignored(Reason::EarlierTerm) => 5,
         Fed::Ignored(Reason::NotWaiting) => 6,
+        Fed::Ignored(Reason::LeaderAlive) => 12,
         Fed::NotLeader { .. } => 7,
         Fed::TooLarge => 8,
         Fed::Stopped(StopReason::Overflow) => 9,
@@ -833,6 +853,45 @@ mod tests {
         [&[1][..], &n(2), &n(1), &n(5), &n(8), &n(4)].concat()
     }
 
+    /// Kinds 6 and 7, the role 3 and the reason 12 come with `PreVote`.
+    #[test]
+    fn the_bytes_of_the_pre_vote() {
+        let message = |body| Message {
+            from: NodeId(2),
+            to: NodeId(1),
+            term: Term(5),
+            body,
+        };
+        let ask = message(Body::PreVote {
+            proposed_term: Term(6),
+            last_index: LogIndex(8),
+            last_term: Term(4),
+        });
+        let reply = message(Body::PreVoteReply {
+            proposed_term: Term(6),
+            granted: true,
+        });
+        let head = [&n(2)[..], &n(1), &n(5)].concat();
+        for (message, expected) in [
+            (ask, [&[6][..], &head, &n(6), &n(8), &n(4)].concat()),
+            (reply, [&[7][..], &head, &n(6), &[1]].concat()),
+        ] {
+            let mut out = Vec::new();
+            put_message(&mut out, &message);
+            assert_eq!(out, expected);
+        }
+        let mut out = Vec::new();
+        put_summary(
+            &mut out,
+            &Summary {
+                role: Role::PreCandidate,
+                ..summary()
+            },
+        );
+        assert_eq!(out[0], 3);
+        assert_eq!(result_of(Fed::Ignored(Reason::LeaderAlive)), 12);
+    }
+
     #[test]
     fn the_bytes_of_the_begin_of_a_run() {
         let mut settings = Settings::script(3);
@@ -1253,6 +1312,7 @@ mod tests {
                 }),
                 11,
             ),
+            (Fed::Ignored(Reason::LeaderAlive), 12),
         ];
         for (fed, number) in all {
             assert_eq!(result_of(fed), number, "{fed:?}");

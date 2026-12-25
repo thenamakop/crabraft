@@ -28,6 +28,8 @@ pub enum Reason {
     EarlierTerm,
     /// A reply that this node, in its role, doesn't wait for.
     NotWaiting,
+    /// A vote request while this node hears a leader, with the switch on.
+    LeaderAlive,
 }
 
 fn too_high(value: u64) -> bool {
@@ -66,11 +68,35 @@ fn bad_entries(prev_index: LogIndex, prev_term: Term, sender: Term, entries: &[E
 /// A message that contradicts itself.
 fn malformed(message: &Message) -> bool {
     let term = message.term;
-    if term.0 == 0 || too_high(term.0) {
+    // Before the first election a node's term is 0, and it may ask then.
+    let may_be_first = matches!(
+        message.body,
+        Body::PreVote { .. } | Body::PreVoteReply { .. }
+    );
+    if (term.0 == 0 && !may_be_first) || too_high(term.0) {
         return true;
     }
     match &message.body {
         Body::VoteReply { .. } | Body::AppendReply(AppendOutcome::StaleTerm) => false,
+        Body::PreVote {
+            proposed_term,
+            last_index,
+            last_term,
+        } => {
+            term.next() != Some(*proposed_term)
+                || too_high(proposed_term.0)
+                || too_high(last_index.0)
+                || half_empty(*last_index, *last_term)
+                || *last_term > term
+        }
+        Body::PreVoteReply {
+            proposed_term,
+            granted,
+        } => {
+            proposed_term.0 == 0
+                || too_high(proposed_term.0)
+                || (*granted && term >= *proposed_term)
+        }
         // A candidate has no entry of its own term yet.
         Body::RequestVote {
             last_index,
@@ -143,8 +169,33 @@ impl Node {
         if malformed(&message) {
             return Ok(Stepped::Ignored(Reason::Malformed));
         }
-        // Row 5.
         let newer = message.term > self.hard.term;
+        match message.body {
+            // Row 2.
+            Body::PreVote {
+                proposed_term,
+                last_index,
+                last_term,
+            } => {
+                self.answer_pre_vote(from, proposed_term, last_index, last_term);
+                return Ok(Stepped::Done);
+            }
+            // Row 3.
+            Body::PreVoteReply {
+                proposed_term,
+                granted,
+            } if !newer => return self.count_pre_vote(from, proposed_term, granted),
+            // Row 4, exception X3: a leader that is heard isn't deposed.
+            Body::RequestVote { .. }
+                if newer
+                    && self.config.stability_checks
+                    && (self.role == Role::Leader || self.hears_a_leader()) =>
+            {
+                return Ok(Stepped::Ignored(Reason::LeaderAlive));
+            }
+            _ => {}
+        }
+        // Row 5.
         if newer {
             self.take_term(message.term);
         }
@@ -169,7 +220,10 @@ impl Node {
             Body::RequestVote { .. } => {
                 self.send(message.from, Body::VoteReply { granted: false });
             }
-            Body::VoteReply { .. } | Body::AppendReply(_) => {
+            Body::VoteReply { .. }
+            | Body::AppendReply(_)
+            | Body::PreVote { .. }
+            | Body::PreVoteReply { .. } => {
                 return Stepped::Ignored(Reason::EarlierTerm);
             }
         }
@@ -200,6 +254,57 @@ impl Node {
             // Installing comes with snapshots. Until then the sender only leads.
             Body::InstallSnapshot { .. } => self.follow(from)?,
             Body::AppendReply(outcome) => return Ok(self.peer_answered(from, outcome)),
+            Body::PreVote { .. } | Body::PreVoteReply { .. } => {
+                return Ok(Stepped::Ignored(Reason::NotWaiting));
+            }
+        }
+        Ok(Stepped::Done)
+    }
+
+    /// "Heard from a leader within `E` ticks" (Raft design 5).
+    fn hears_a_leader(&self) -> bool {
+        self.leader.is_some() && self.elapsed < self.config.election_ticks
+    }
+
+    /// Whether a log that ends like this is at least as up to date as ours.
+    fn up_to_date(&self, last_index: LogIndex, last_term: Term) -> bool {
+        (last_term, last_index) >= (self.log.last_term(), self.log.last_index())
+    }
+
+    /// Exception X1: always answered, whatever our own switch says, and nothing changes.
+    fn answer_pre_vote(
+        &mut self,
+        from: crate::types::NodeId,
+        proposed_term: Term,
+        last_index: LogIndex,
+        last_term: Term,
+    ) {
+        let granted = proposed_term > self.hard.term
+            && self.up_to_date(last_index, last_term)
+            && self.role != Role::Leader
+            && !self.hears_a_leader();
+        let reply = Body::PreVoteReply {
+            proposed_term,
+            granted,
+        };
+        self.send(from, reply);
+    }
+
+    /// Exception X2: a grant counts as a pre-vote and does nothing else.
+    fn count_pre_vote(
+        &mut self,
+        from: crate::types::NodeId,
+        proposed_term: Term,
+        granted: bool,
+    ) -> Result<Stepped, Error> {
+        if self.role != Role::PreCandidate || self.hard.term.next() != Some(proposed_term) {
+            return Ok(Stepped::Ignored(Reason::NotWaiting));
+        }
+        if granted {
+            self.votes.insert(from);
+            if self.votes.len() >= self.majority() {
+                self.start_election()?;
+            }
         }
         Ok(Stepped::Done)
     }
@@ -213,10 +318,12 @@ impl Node {
     ) -> bool {
         let repeated = self.hard.vote == Some(candidate);
         let free = self.hard.vote.is_none() && self.leader.is_none();
-        let up_to_date = (last_term, last_index) >= (self.log.last_term(), self.log.last_index());
-        let granted = (repeated || free) && up_to_date;
+        let granted = (repeated || free) && self.up_to_date(last_index, last_term);
         if granted && !repeated {
             self.hard.vote = Some(candidate);
+            if self.role == Role::PreCandidate {
+                self.become_follower();
+            }
             self.elapsed = 0;
         }
         granted

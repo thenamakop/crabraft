@@ -16,6 +16,8 @@ use crate::types::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Follower,
+    /// Asking whether it would win an election.
+    PreCandidate,
     Candidate,
     Leader,
 }
@@ -29,7 +31,7 @@ pub struct Progress {
     pub matched: LogIndex,
     /// The highest round that the peer has answered.
     pub confirmed: Round,
-    /// Whether it answered since the leader began.
+    /// Whether it answered since the leader began or last checked for a majority.
     pub active: bool,
 }
 
@@ -46,7 +48,7 @@ pub struct Status {
     pub persisted: LogIndex,
     pub elapsed: u64,
     pub timeout: u64,
-    /// The nodes whose votes a candidate has counted.
+    /// The nodes whose votes a candidate, or a pre-candidate, has counted.
     pub votes: Vec<NodeId>,
     /// A leader's last broadcast, the ticks since it, and whether the next one is due.
     pub round: Round,
@@ -171,10 +173,17 @@ impl Node {
             if self.beat >= self.config.heartbeat_ticks {
                 self.broadcast_due = true;
             }
+            if self.config.stability_checks {
+                self.check_quorum();
+            }
         } else {
             self.elapsed = self.elapsed.saturating_add(1);
             if self.elapsed >= self.timeout {
-                self.start_election()?;
+                if self.config.stability_checks {
+                    self.start_pre_vote()?;
+                } else {
+                    self.start_election()?;
+                }
             }
         }
         Ok(())
@@ -310,7 +319,55 @@ impl Node {
         (self.config.members.len() / 2).saturating_add(1)
     }
 
-    fn start_election(&mut self) -> Result<(), Error> {
+    /// Raft design 8.4: every `E` ticks, whether a majority has answered since the last
+    /// time. If not, this node follows in the same term and knows no leader.
+    fn check_quorum(&mut self) {
+        self.elapsed = self.elapsed.saturating_add(1);
+        if self.elapsed < self.config.election_ticks {
+            return;
+        }
+        let active = self.peers.values().filter(|peer| peer.active).count();
+        if active.saturating_add(1) < self.majority() {
+            self.leader = None;
+            self.become_follower();
+        } else {
+            self.elapsed = 0;
+            for peer in self.peers.values_mut() {
+                peer.active = false;
+            }
+        }
+    }
+
+    /// Raft design 8.1, step 2: ask first, and leave term and vote as they are.
+    fn start_pre_vote(&mut self) -> Result<(), Error> {
+        let Some(proposed_term) = self.hard.term.next() else {
+            return Err(self.stop(StopReason::Overflow));
+        };
+        self.role = Role::PreCandidate;
+        self.leader = None;
+        self.votes.clear();
+        self.votes.insert(self.config.id);
+        self.restart_timer();
+        if self.votes.len() >= self.majority() {
+            return self.start_election();
+        }
+        self.send_to_all(&Body::PreVote {
+            proposed_term,
+            last_index: self.log.last_index(),
+            last_term: self.log.last_term(),
+        });
+        Ok(())
+    }
+
+    fn send_to_all(&mut self, body: &Body) {
+        for peer in self.config.members.clone() {
+            if peer != self.config.id {
+                self.send(peer, body.clone());
+            }
+        }
+    }
+
+    pub(crate) fn start_election(&mut self) -> Result<(), Error> {
         let Some(term) = self.hard.term.next() else {
             return Err(self.stop(StopReason::Overflow));
         };
@@ -324,15 +381,10 @@ impl Node {
         self.restart_timer();
         // Messages of an earlier term are as good as lost.
         self.outbox.clear();
-        let body = Body::RequestVote {
+        self.send_to_all(&Body::RequestVote {
             last_index: self.log.last_index(),
             last_term: self.log.last_term(),
-        };
-        for peer in self.config.members.clone() {
-            if peer != self.config.id {
-                self.send(peer, body.clone());
-            }
-        }
+        });
         Ok(())
     }
 
