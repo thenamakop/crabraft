@@ -110,7 +110,9 @@ fn a_crash_after_the_sync_keeps_term_and_vote() {
     let mut node = start(create());
     tick_until_election(&mut node);
     assert_eq!(node.step(&mut Sink::default()), Step::Store);
-    let node = start(node.into_log());
+    let mut log = node.into_log();
+    log.power_failure(false); // Only what is synced stays.
+    let node = start(log);
     let status = node.status();
     assert_eq!(
         (status.role, status.term, status.vote),

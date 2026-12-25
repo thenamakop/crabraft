@@ -135,10 +135,18 @@ fn log_with_an_entry() -> MemLog {
 
 #[test]
 fn a_leader_stays_although_every_follower_rejects() {
+    // With the switch on, so that a leader without answers would step down.
+    let switched = |id, log| {
+        let config = Config {
+            stability_checks: true,
+            ..config(id, 3)
+        };
+        Node::start(log, config, id).unwrap()
+    };
     let mut nodes = vec![
-        node(1, log_with_an_entry()),
-        node(2, create()),
-        node(3, create()),
+        switched(1, log_with_an_entry()),
+        switched(2, create()),
+        switched(3, create()),
     ];
     for _ in 0..20 {
         nodes[0].tick();

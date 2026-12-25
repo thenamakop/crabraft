@@ -492,6 +492,12 @@ mod tests {
             command: vec![2],
         });
         assert_eq!(node.queued(), 2);
+        // Long enough for an election, whose vote is a record.
+        for _ in 0..20 {
+            node.tick();
+            while node.step(&mut Sink::default()) != Step::Idle {}
+        }
+        assert!(node.disk().records().count() > 0);
     }
 
     #[test]

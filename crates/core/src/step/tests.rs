@@ -133,9 +133,9 @@ fn kept(node: &Node) -> (Term, Option<NodeId>, crate::Log, LogIndex) {
 }
 
 fn ignored(node: &mut Node, message: Message, reason: Reason) {
-    let before = kept(node);
+    let before = (node.status(), node.log().clone());
     assert_eq!(node.step(message), Ok(Stepped::Ignored(reason)));
-    assert_eq!(kept(node), before);
+    assert_eq!((node.status(), node.log().clone()), before);
     assert_eq!(sent(node), vec![]);
 }
 

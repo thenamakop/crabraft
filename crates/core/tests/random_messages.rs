@@ -219,11 +219,7 @@ fn run(
                             Reason::LeaderAlive => "leader alive",
                             _ => "ignored",
                         });
-                        let after = node.status();
-                        prop_assert_eq!(
-                            (after.term, after.vote, after.commit),
-                            (before.term, before.vote, before.commit)
-                        );
+                        prop_assert_eq!(&node.status(), &before);
                         prop_assert_eq!(node.log(), &log);
                     }
                     Err(Error::Stopped(_)) => count("stopped"),
