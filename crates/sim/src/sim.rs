@@ -1491,4 +1491,31 @@ mod tests {
         let refused = Sim::new(7, settings).map(|_| ()).unwrap_err();
         assert!(matches!(refused, Failure::Refused(_)), "{refused}");
     }
+
+    /// What waits for a node ends with its process, also in the simulator's own list. Else
+    /// the trace would name an old message as the one that was fed.
+    #[test]
+    fn a_crash_forgets_what_waited_for_the_node() {
+        let mut sim = cluster(3);
+        let asks = |term| Message {
+            term: Term(term),
+            ..vote_request()
+        };
+        // The first one makes the node busy, the second one waits.
+        sim.handle(Event::Arrive(0, false, asks(5))).unwrap();
+        sim.handle(Event::Arrive(1, false, asks(6))).unwrap();
+        sim.crash(NODE, false, 0);
+        sim.start_again(NODE).unwrap();
+        sim.handle(Event::Arrive(2, false, asks(7))).unwrap();
+        let fed = sim
+            .trace()
+            .events()
+            .iter()
+            .rev()
+            .find_map(|t| match &t.event {
+                trace::Event::Feed { input, .. } => Some(input.clone()),
+                _ => None,
+            });
+        assert_eq!(fed, Some(Some(Input::Message(asks(7)))));
+    }
 }
