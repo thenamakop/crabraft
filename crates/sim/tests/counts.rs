@@ -10,6 +10,7 @@ use crabraft_sim::{Failure, Outcome, Sim, run_into};
 const SWEEP: Env = Env {
     seed: None,
     ci: false,
+    hashes: None,
 };
 
 /// The counts of a run of three calm nodes with these faults.
@@ -142,6 +143,7 @@ fn a_replay_demands_no_count() {
     let env = Env {
         seed: Some(7),
         ci: false,
+        hashes: None,
     };
     let report = sweep_with(0, 1000, &env, PHASE_2, run_into);
     let text = report.lines().join("\n");

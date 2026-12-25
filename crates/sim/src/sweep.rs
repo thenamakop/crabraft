@@ -17,12 +17,14 @@ pub const PARTS: u64 = 4;
 const SHOWN: usize = 10;
 
 /// What the environment says about a sweep.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Env {
     /// `CRAB_SEED`: replay this seed and nothing else.
     pub seed: Option<u64>,
     /// `CI`: a sweep must really be a sweep.
     pub ci: bool,
+    /// `CRAB_HASHES`: write hash data to files in this folder.
+    pub hashes: Option<String>,
 }
 
 impl Env {
@@ -34,7 +36,8 @@ impl Env {
             .ok()
             .map(|seed| seed.parse().expect("CRAB_SEED is a number"));
         let ci = std::env::var_os("CI").is_some();
-        Self { seed, ci }
+        let hashes = std::env::var("CRAB_HASHES").ok();
+        Self { seed, ci, hashes }
     }
 }
 
@@ -61,7 +64,7 @@ pub struct Report {
 impl Report {
     /// A replay in CI would pass for a sweep, so it fails.
     fn replay_in_ci(&self) -> bool {
-        self.replay.is_some_and(|env| env.ci)
+        self.replay.as_ref().is_some_and(|env| env.ci)
     }
 
     #[must_use]
@@ -175,6 +178,9 @@ pub fn sweep(part: u64) -> Report {
 
 /// The sweep with the number of seeds, the environment and the run given. With a seed in the
 /// environment it runs that seed only, whatever the part, and writes its trace.
+///
+/// # Panics
+/// If `CRAB_HASHES` is set and the output file cannot be written.
 pub fn sweep_with(
     part: u64,
     seeds: u64,
@@ -192,10 +198,13 @@ pub fn sweep_with(
             Some(_) => 1,
             None => (seeds + PARTS - 1 - part) / PARTS,
         },
-        replay: env.seed.map(|_| *env),
+        replay: env.seed.map(|_| env.clone()),
         promised,
         ..Report::default()
     };
+
+    let mut hash_lines = Vec::new();
+
     for seed in chosen {
         let mut sim = None;
         let result = caught(|| run(seed, &mut sim));
@@ -204,7 +213,9 @@ pub fn sweep_with(
             counts::add(&mut report.counts, &counts::counts(sim.trace()));
         }
         match result {
-            Ok(outcome) => report.with_leader += u64::from(outcome.leader_elected),
+            Ok(outcome) => {
+                report.with_leader += u64::from(outcome.leader_elected);
+            }
             Err(failure) => {
                 // Only for the seeds that are printed: each report writes a file.
                 if let Failure::Violation {
@@ -221,6 +232,11 @@ pub fn sweep_with(
                 report.failures.push((seed, failure));
             }
         }
+        if env.hashes.is_some()
+            && let Some(sim) = &sim
+        {
+            hash_lines.push(format!("{seed}, {:016x}, 0, 0", sim.trace().hash()));
+        }
         if let (Some(_), Some(sim)) = (env.seed, &sim) {
             let name = format!("seed-{seed}.txt");
             match trace_file::write(&name, &sim.trace().text()) {
@@ -232,5 +248,11 @@ pub fn sweep_with(
             }
         }
     }
+
+    if let Some(folder) = &env.hashes {
+        let path = format!("{folder}/part-{part}.txt");
+        let _ = trace_file::write(&path, &hash_lines.join("\n"));
+    }
+
     report
 }

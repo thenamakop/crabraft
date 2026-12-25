@@ -10,6 +10,7 @@ use crabraft_sim::{Failure, Limit, Outcome, Plant, Sim, run_into, trace_file};
 const SWEEP: Env = Env {
     seed: None,
     ci: false,
+    hashes: None,
 };
 
 fn text(report: &Report) -> String {
@@ -167,6 +168,7 @@ fn a_replay_runs_one_seed_and_says_so() {
     let env = Env {
         seed: Some(7),
         ci: false,
+        hashes: None,
     };
     let seen = std::cell::RefCell::new(Vec::new());
     let report = sweep_with(0, 1000, &env, &[], |seed, slot| {
@@ -183,6 +185,7 @@ fn a_replay_fails_in_ci() {
     let env = Env {
         seed: Some(7),
         ci: true,
+        hashes: None,
     };
     let report = sweep_with(0, 1000, &env, &[], run_into);
     assert!(!report.passed());
@@ -194,6 +197,7 @@ fn a_replay_writes_the_trace_and_names_it() {
     let env = Env {
         seed: Some(11),
         ci: false,
+        hashes: None,
     };
     let report = sweep_with(0, 1000, &env, &[], run_into);
     let path = report.trace_file.clone().unwrap();
