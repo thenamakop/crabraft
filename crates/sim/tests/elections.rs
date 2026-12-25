@@ -1,6 +1,6 @@
 //! The dangerous elections, played by script (Raft 8.3, Sim 6.5).
 
-use crabraft_core::{Body, HardState, NodeId, Reason, Role, Term};
+use crabraft_core::{Body, Entry, HardState, LogIndex, NodeId, Payload, Reason, Role, Term};
 use crabraft_node::{Fed, Input};
 use crabraft_sim::Sim;
 use crabraft_sim::settings::{Settings, TICK};
@@ -11,13 +11,17 @@ const SEED: u64 = 7;
 /// A first tick so late that the node only answers during a script.
 const LATE: u64 = 1000;
 
-/// A log that leaves its node in this term.
+/// A log that leaves its node in this term, without entries.
 fn log(term: u64) -> MemLog {
+    log_with(term, Vec::new())
+}
+
+fn log_with(term: u64, entries: Vec<Entry>) -> MemLog {
     let hard_state = HardState {
         term: Term(term),
         vote: None,
     };
-    let body = Stored::Entries(Vec::new());
+    let body = Stored::Entries(entries);
     let mut log = MemLog::default();
     log.write(Record { hard_state, body }).unwrap();
     log.sync().unwrap();
@@ -336,4 +340,25 @@ fn a_node_with_a_higher_term_returns_and_the_leader_steps_down() {
         },
     );
     assert_eq!(sim.record().leader(Term(1)), Some(NodeId(1)));
+}
+
+/// X1. Node 1 has the switch and the only log that can win. Node 3 is cut off, so node 1
+/// needs the pre-vote of node 2, which has no switch.
+#[test]
+fn a_node_without_the_switch_still_answers_a_pre_vote() {
+    let entry = Entry {
+        index: LogIndex(1),
+        term: Term(1),
+        payload: Payload::Noop,
+    };
+    let mut settings = Settings::script(3);
+    settings.first_ticks = vec![TICK; 3];
+    settings.switch = vec![true, false, false];
+    let logs = vec![log_with(1, vec![entry]), log(1), log(1)];
+    let mut sim = Sim::with_logs(SEED, settings, logs).unwrap();
+    cut_both(&mut sim, 1, 3);
+    cut_both(&mut sim, 2, 3);
+    until(&mut sim, 200, "node 1 leads", |sim| {
+        sim.leader() == Some(NodeId(1))
+    });
 }
