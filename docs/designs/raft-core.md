@@ -1145,7 +1145,7 @@ The promises of section 7.3:
 
 | Rule | Section | Test | Mutant | Phase |
 | --- | --- | --- | --- | --- |
-| X1 A pre-vote is always answered and changes nothing | 6.1 | Script: every reason to grant or refuse. Sweep with mixed switches: a leader within the limit | None: it affects only how fast a leader is found. The mixed sweep must fail without it | 2 |
+| X1 A pre-vote is always answered and changes nothing | 6.1 | Script: every reason to grant or refuse. Script: one node is cut off, and the only node that can win needs the pre-vote of a node without the switch. Sweep with mixed switches: a leader within the limit | None: it affects only how fast a leader is found. The script with the cut-off node must fail without it. The mixed sweep can't, because the healed period cuts no node off. If the nodes with the switch are a majority, they can elect one of their own. If they aren't, they never lead, so the best log is on a node without the switch, and that node needs no pre-vote | 2 |
 | X2 A pre-vote reply with a lower term counts only as a pre-vote | 6.1 | Script: a majority of pre-votes without real votes gives no leader | None: no state is changed. The script fails if the reply does more | 2 |
 | X3 A vote request is ignored while a leader is heard | 6.1 | Script: a returning node doesn't depose the leader. Count of unneeded elections with the switch on and off | None: the same as a lost message, so nothing can break safety | 2 |
 | X4 A message from an old leader gets an answer | 6.1 | Script: a node with a higher term returns, switch on. The leader steps down, and the cluster elects one again | None: it affects only progress. The script fails without the answer | 2 |
