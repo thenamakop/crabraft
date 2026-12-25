@@ -2,6 +2,7 @@
 
 use crabraft_core::NodeId;
 use crabraft_sim::checks::{Property, Row, Violation};
+use crabraft_sim::schedule::{Entry, Fault, Target};
 use crabraft_sim::settings::{Settings, TICK};
 use crabraft_sim::sweep::{Env, Report, sweep_with};
 use crabraft_sim::{Failure, Limit, Outcome, Plant, Sim, run_into, trace_file};
@@ -74,6 +75,46 @@ fn refused_settings_fail_the_sweep() {
         unreachable!("the settings are refused");
     });
     assert!(matches!(report.failures[..], [(0, Failure::Refused(_))]));
+    assert!(!report.passed());
+}
+
+#[test]
+fn a_schedule_that_is_not_valid_fails_the_sweep() {
+    let report = sweep_with(0, 1, &SWEEP, |seed, slot| {
+        let pause = Fault::Pause {
+            target: Target::Leader,
+            duration: TICK,
+        };
+        let entry = Entry {
+            number: 0,
+            at: 0,
+            fault: pause,
+        };
+        let twice = vec![entry.clone(), entry];
+        *slot = Some(Sim::with_schedule(seed, Settings::script(3), twice)?);
+        unreachable!("the schedule is refused");
+    });
+    assert!(matches!(report.failures[..], [(0, Failure::Schedule(_))]));
+    assert!(!report.passed());
+}
+
+#[test]
+fn any_error_of_a_run_fails_the_sweep() {
+    let artificial = Failure::Start {
+        node: 1,
+        error: "artificial".to_owned(),
+    };
+    let report = sweep_with(0, 8, &SWEEP, |seed, _| {
+        if seed == 4 {
+            Err(artificial.clone())
+        } else {
+            Ok(Outcome {
+                leader_elected: true,
+            })
+        }
+    });
+    assert_eq!(report.failures, [(4, artificial)]);
+    assert_eq!((report.runs, report.expected), (2, 2));
     assert!(!report.passed());
 }
 

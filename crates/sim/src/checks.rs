@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crabraft_core::{
-    AppendOutcome, Body, Entry, LogIndex, Message, NodeId, Role, SnapshotMeta, Term,
+    AppendOutcome, Body, Entry, LogIndex, Message, NodeId, Restored, Role, SnapshotMeta, Term,
 };
 
 use crate::record::{Origin, Record, Stored};
@@ -80,6 +80,12 @@ impl Checker {
         &self.record
     }
 
+    /// For a test that needs a record that no run has made.
+    #[cfg(test)]
+    pub(crate) fn record_mut(&mut self) -> &mut Record {
+        &mut self.record
+    }
+
     #[must_use]
     pub fn view(&self, node: NodeId) -> Option<&View> {
         self.views.get(&node)
@@ -88,6 +94,13 @@ impl Checker {
     /// A step that no row of the table names: the view is only kept.
     pub fn observed(&mut self, view: View) {
         self.views.insert(view.status.id, view);
+    }
+
+    /// What is durable of a node, calculated again from its disk at the end of a run.
+    pub fn recalculated(&mut self, node: NodeId, durable: Restored) {
+        if let Some(view) = self.views.get_mut(&node) {
+            view.durable = durable;
+        }
     }
 
     /// The row *Feed*.

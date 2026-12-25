@@ -326,7 +326,7 @@ The ranges are chosen, not measured. The counts of section 8.4 decide whether th
 
 ### 6.5 Scripts
 
-A script is a test with a fixed order of events, for example Figure 8. It uses the same simulator and the same checks, but no schedule. It can run the cluster until a condition holds, cut links, hold or drop single messages, crash a node at an operation, and send requests. A script must also assert that the dangerous situation was reached, for example that the old leader still believes it leads.
+A script is a test with a fixed order of events, for example Figure 8. It uses the same simulator and the same checks, but no schedule. It can run the cluster until a condition holds, cut links, hold or drop single messages, crash a node at an operation, send requests, and put a message of its own into the network. A script must also assert that the dangerous situation was reached, for example that the old leader still believes it leads.
 
 **Weakest point.** The kinds of faults are the ones we thought of. The FDB paper (section 4) reports bugs that came from an operating system whose real contract was weaker than believed, and no simulator built on that belief can find them.
 

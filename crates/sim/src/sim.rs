@@ -3,8 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crabraft_core::{Config, ENTRY_OVERHEAD, MAX_COMMAND_BYTES, Message, NodeId, Role, Status};
-use crabraft_node::{Answer, Ended, Exit, Input, Node, RequestId, Step, create};
+use crabraft_core::{
+    Config, ENTRY_OVERHEAD, MAX_COMMAND_BYTES, Message, NodeId, Reason, Role, Status,
+};
+use crabraft_node::{Answer, Ended, Exit, Fed, Input, Node, RequestId, Step, create};
 use crabraft_storage::{Crashed, MemLog, Operation, Planned, Process, replay};
 
 use crate::Outcome;
@@ -45,6 +47,8 @@ pub enum Failure {
     MaxEvents(Limit, u64),
     #[error("no common leader within {limit} units of the healed period")]
     NoLeader { limit: u64 },
+    #[error("node {node} got a message that is {reason:?}")]
+    BadMessage { node: u64, reason: Reason },
     #[error("node {node} ended: {reason}")]
     Ended { node: u64, reason: Ended },
     #[error("node {node} did not start: {error}")]
@@ -509,6 +513,15 @@ impl Sim {
         Ok(request)
     }
 
+    /// Puts a message into the network, as a script does. No node has sent it, so it is
+    /// not checked.
+    ///
+    /// # Errors
+    /// Why the run failed.
+    pub fn inject(&mut self, message: Message) -> Result<(), Failure> {
+        self.send(message)
+    }
+
     /// Puts an input into the queue of a node that is up. Says whether it is up.
     fn give(&mut self, id: NodeId, input: Input) -> bool {
         let slot = self.nodes.get_mut(&id);
@@ -661,6 +674,13 @@ impl Sim {
 
     /// Everything once more against the record, at the end of a run.
     fn check_all(&mut self) -> Result<(), Failure> {
+        // `durable(n)` once more for every node, from the disk as it is now.
+        let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
+        for id in ids {
+            if let Some(durable) = self.disk(id).map(|disk| replay(disk.synced())) {
+                self.checker.recalculated(id, durable);
+            }
+        }
         let event = self.trace.events().len() as u64;
         // The row of the end has no start of a node.
         self.checked_at_end = self.judged(self.checker.at_end(event), 0)?;
@@ -909,6 +929,12 @@ impl Sim {
                 }
             };
             self.judged(checked, start)?;
+            // The checks come first, so that they name a broken property before this.
+            if let Step::Feed(Fed::Ignored(reason @ (Reason::Malformed | Reason::Impossible))) =
+                step
+            {
+                return Err(Failure::BadMessage { node: id.0, reason });
+            }
             for message in outbox.messages {
                 self.leave(start, message)?;
             }
@@ -1112,10 +1138,13 @@ fn step_event(
 
 #[cfg(test)]
 mod tests {
-    use crabraft_core::{Body, LogIndex, Term};
+    use crabraft_core::{Body, HardState, LogIndex, Round, Term};
+    use crabraft_storage::{Body as Stored, LogOp, Record};
 
     use super::*;
+    use crate::record::Origin;
     use crate::rng::PLACES;
+    use crate::sweep::{Env, sweep_with};
 
     fn cluster(nodes: u64) -> Sim {
         Sim::new(7, Settings::script(nodes)).unwrap()
@@ -1289,6 +1318,110 @@ mod tests {
             exit_code: 22,
         };
         assert_eq!(step_event(node, NODE, 1, &step, input), Some(ended));
+    }
+
+    /// A calm cluster after its election: the leader, another node and the leader's term.
+    fn led() -> (Sim, NodeId, NodeId, Term) {
+        let mut sim = cluster(3);
+        sim.run_until(40 * TICK, |_| false).unwrap();
+        let leader = sim.leader().unwrap();
+        let other = [NodeId(1), NodeId(2)][usize::from(leader == NodeId(1))];
+        let term = sim.status(leader).unwrap().term;
+        (sim, leader, other, term)
+    }
+
+    fn broken(result: Result<(), Failure>) -> Property {
+        match result {
+            Err(Failure::Violation { violation, .. }) => violation.property,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The core stops, and a property is broken by the same input.
+    #[test]
+    fn the_report_names_the_property_before_the_stop() {
+        let (mut sim, leader, other, term) = led();
+        let origin = Origin {
+            node: other,
+            event: 0,
+        };
+        sim.checker.record_mut().leaders.insert(term, origin);
+        let append = Message {
+            from: other,
+            to: leader,
+            term,
+            body: Body::AppendEntries {
+                prev_index: LogIndex(0),
+                prev_term: Term(0),
+                entries: Vec::new(),
+                commit: LogIndex(0),
+                round: Round(1),
+            },
+        };
+        let result = sim.handle(Event::Arrive(0, false, append));
+        assert_eq!(broken(result), Property::ElectionSafety);
+    }
+
+    #[test]
+    fn an_error_of_the_disk_that_nobody_injected_fails_the_run() {
+        let mut sim = cluster(3);
+        sim.crash(NODE, false, 0);
+        let log = sim.nodes.get_mut(&NODE).unwrap().log.as_mut().unwrap();
+        // The first sync is that of the start.
+        log.fail_nth(LogOp::Sync, 2);
+        sim.start_again(NODE).unwrap();
+        let failure = sim.run_until(40 * TICK, |_| false).unwrap_err();
+        assert!(
+            matches!(
+                failure,
+                Failure::Ended {
+                    node: 1,
+                    reason: Ended::Storage(_)
+                }
+            ),
+            "{failure}"
+        );
+    }
+
+    #[test]
+    fn a_second_vote_that_is_only_on_disk_is_found_at_the_end() {
+        let (mut sim, _, _, term) = led();
+        let voter = (1..=3)
+            .map(NodeId)
+            .find(|&id| Some(id) != sim.leader() && sim.record().vote(id, term).is_some())
+            .unwrap();
+        sim.crash(voter, false, 0);
+        let log = sim.nodes.get_mut(&voter).unwrap().log.as_mut().unwrap();
+        let hard_state = HardState {
+            term,
+            vote: Some(voter),
+        };
+        let body = Stored::Entries(Vec::new());
+        log.write(Record { hard_state, body }).unwrap();
+        log.sync().unwrap();
+        assert_eq!(broken(sim.check_all()), Property::OneVotePerTerm);
+    }
+
+    #[test]
+    fn too_many_messages_at_one_time_fail_the_sweep() {
+        let report = sweep_with(0, 1, &Env::default(), |seed, slot| {
+            let sim = slot.insert(Sim::new(seed, Settings::script(3))?);
+            sim.network.places.insert((NODE, NodeId(2)), (0, PLACES));
+            sim.handle(Event::Arrive(0, false, vote_request()))?;
+            sim.handle(SYNC_OVER)?;
+            Ok(Outcome {
+                leader_elected: false,
+            })
+        });
+        assert!(
+            matches!(
+                report.failures[..],
+                [(0, Failure::Internal(Internal::PlacesFull { .. }))]
+            ),
+            "{:?}",
+            report.failures
+        );
+        assert!(!report.passed());
     }
 
     #[test]
