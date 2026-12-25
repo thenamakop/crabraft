@@ -296,11 +296,12 @@ fn a_returning_node_does_not_depose_the_leader() {
     let later = sim.now() + 100 * TICK;
     sim.run_until(later, |_| false).unwrap();
     for node in [1, 2] {
+        let now = sim.status(NodeId(node)).unwrap().term;
+        assert_eq!(now, term, "node 3 deposed the leader of node {node}");
         assert!(
             answers_to(&sim, node, 3).contains(&Fed::Ignored(Reason::LeaderAlive)),
             "node {node} got no request of node 3"
         );
-        assert_eq!(sim.status(NodeId(node)).unwrap().term, term);
     }
     assert_eq!(sim.leader(), Some(NodeId(1)));
 }
