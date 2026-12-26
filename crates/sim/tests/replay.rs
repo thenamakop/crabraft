@@ -248,6 +248,43 @@ fn a_broken_property_in_the_sweep_prints_its_report() {
     assert_both_replay_lines(&text);
 }
 
+#[test]
+fn the_report_names_the_runs_with_the_most_events() {
+    let report = sweep_with(0, 12, &SWEEP, &[], run_into);
+    assert!(report.passed(), "{}", text(&report));
+    // The counts of the same runs by hand, to see which run had the most.
+    let mut most_queue = None;
+    let mut most_trace = None;
+    for seed in [0u64, 4, 8] {
+        let mut slot = None;
+        run_into(seed, &mut slot).unwrap();
+        let sim = slot.unwrap();
+        let queue = sim.queue_events();
+        let trace_events = u64::try_from(sim.trace().events().len()).unwrap();
+        if most_queue.as_ref().is_none_or(|(_, m)| queue > *m) {
+            most_queue = Some((seed, queue));
+        }
+        if most_trace.as_ref().is_none_or(|(_, m)| trace_events > *m) {
+            most_trace = Some((seed, trace_events));
+        }
+    }
+    let (qseed, qcount) = most_queue.unwrap();
+    let (tseed, tcount) = most_trace.unwrap();
+    let lines = text(&report);
+    assert!(
+        lines.contains(&format!(
+            "sweep_0: the most queue events of one run: {qcount} of seed {qseed}"
+        )),
+        "{lines}"
+    );
+    assert!(
+        lines.contains(&format!(
+            "sweep_0: the most trace events of one run: {tcount} of seed {tseed}"
+        )),
+        "{lines}"
+    );
+}
+
 /// Where the hash files land, as `trace_file` sees the target folder.
 fn hash_file(folder: &str, part: u64) -> String {
     let target = std::env::var("CARGO_TARGET_DIR")

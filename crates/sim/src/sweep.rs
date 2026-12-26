@@ -71,6 +71,10 @@ pub struct Report {
     pub failures: Vec<(u64, Failure)>,
     /// The full report of a failing seed that broke a property.
     pub reports: BTreeMap<u64, Vec<String>>,
+    /// The seed and the queue events of the run with the most queue events.
+    pub most_queue_events: Option<(u64, u64)>,
+    /// The seed and the trace events of the run with the most trace events.
+    pub most_trace_events: Option<(u64, u64)>,
     /// Set for a replay.
     pub replay: Option<Env>,
     /// The file of the readable trace of a replay.
@@ -134,6 +138,16 @@ impl Report {
             lines.push(format!(
                 "sweep_{part}: {runs} runs, {with_leader} with a leader"
             ));
+            if let Some((seed, events)) = self.most_queue_events {
+                lines.push(format!(
+                    "sweep_{part}: the most queue events of one run: {events} of seed {seed}"
+                ));
+            }
+            if let Some((seed, events)) = self.most_trace_events {
+                lines.push(format!(
+                    "sweep_{part}: the most trace events of one run: {events} of seed {seed}"
+                ));
+            }
         } else {
             if let Some(path) = &self.trace_file {
                 lines.push(format!("trace written to {path}"));
@@ -240,6 +254,20 @@ pub fn sweep_with(
         report.runs += 1;
         if let Some(sim) = &sim {
             counts::add(&mut report.counts, &counts::counts(sim.trace()));
+            let queue_events = sim.queue_events();
+            if report
+                .most_queue_events
+                .is_none_or(|(_, most)| queue_events > most)
+            {
+                report.most_queue_events = Some((seed, queue_events));
+            }
+            let trace_events = u64::try_from(sim.trace().events().len()).unwrap_or(0);
+            if report
+                .most_trace_events
+                .is_none_or(|(_, most)| trace_events > most)
+            {
+                report.most_trace_events = Some((seed, trace_events));
+            }
         }
         match result {
             Ok(outcome) => {

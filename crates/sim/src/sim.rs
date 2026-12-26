@@ -327,6 +327,12 @@ impl Sim {
         &self.sent
     }
 
+    /// The queue events the run has handled so far.
+    #[must_use]
+    pub fn queue_events(&self) -> u64 {
+        self.handled
+    }
+
     /// Every event so far.
     #[must_use]
     pub fn trace(&self) -> &Trace {
