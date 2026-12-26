@@ -487,7 +487,7 @@ impl Node {
         );
     }
 
-    /// Raft design 9.4, step 1.
+    /// Raft design 9.4, after the checks of 6.2.
     fn peer_answered(&mut self, from: crate::types::NodeId, outcome: AppendOutcome) -> Stepped {
         if self.role != Role::Leader {
             return Stepped::Ignored(Reason::NotWaiting);
@@ -501,10 +501,33 @@ impl Node {
         if round > self.round || matched > self.log.last_index() {
             return Stepped::Ignored(Reason::Impossible);
         }
-        if let Some(peer) = self.peers.get_mut(&from) {
-            peer.active = true;
-            peer.confirmed = peer.confirmed.max(round);
+        let Some(peer) = self.peers.get_mut(&from) else {
+            return Stepped::Done;
+        };
+        peer.active = true;
+        peer.confirmed = peer.confirmed.max(round);
+        match outcome {
+            AppendOutcome::Accepted { match_index, .. } => {
+                peer.matched = peer.matched.max(match_index);
+                peer.next = peer.next.max(LogIndex(peer.matched.0.saturating_add(1)));
+            }
+            AppendOutcome::Rejected {
+                conflict_term,
+                conflict_index,
+                ..
+            } => {
+                // Raft design 9.3: a term we lack is skipped whole, a term we have
+                // up to after our last entry of it.
+                let target = match self.log.last_of(conflict_term) {
+                    Some(last) if conflict_term != Term(0) => LogIndex(last.0.saturating_add(1)),
+                    _ => conflict_index,
+                };
+                let floor = LogIndex(peer.matched.0.saturating_add(1));
+                peer.next = peer.next.min(target).max(floor);
+            }
+            AppendOutcome::StaleTerm => {}
         }
+        self.commit_what_a_majority_stores();
         Stepped::Done
     }
 }

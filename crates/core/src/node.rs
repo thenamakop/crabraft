@@ -489,7 +489,7 @@ impl Node {
     }
 
     /// Counts the nodes that store an entry, and commits it only if it is from this term.
-    fn commit_what_a_majority_stores(&mut self) {
+    pub(crate) fn commit_what_a_majority_stores(&mut self) {
         let mut stored: Vec<LogIndex> = self.peers.values().map(|peer| peer.matched).collect();
         stored.push(self.persisted);
         stored.sort_unstable_by(|a, b| b.cmp(a));

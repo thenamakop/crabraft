@@ -116,6 +116,16 @@ impl Log {
         first.map_or(self.snapshot.index, |entry| entry.index)
     }
 
+    /// The last index at which the log has an entry of `term`, if any.
+    pub(crate) fn last_of(&self, term: Term) -> Option<LogIndex> {
+        let entry = self.entries.iter().rev().find(|entry| entry.term == term);
+        match entry {
+            Some(entry) => Some(entry.index),
+            None if self.snapshot.term == term => Some(self.snapshot.index),
+            None => None,
+        }
+    }
+
     /// The term at `index`, if the log knows it.
     #[must_use]
     pub fn term_at(&self, index: LogIndex) -> Option<Term> {

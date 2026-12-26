@@ -373,14 +373,37 @@ fn a_stale_term_at_a_leader_in_its_term_is_ignored() {
     ignored(&mut leader(), msg(2, 1, stale()), Reason::EarlierTerm);
 }
 
-/// Until ticket 13 the leader only notes who answered, and in which round.
-#[test]
-fn a_leader_notes_an_answer_and_moves_neither_match_nor_next() {
-    let mut node = leader();
-    let peer = |node: &Node, id| {
-        let peers = node.status().peers;
-        peers.iter().find(|(peer, _)| peer.0 == id).unwrap().1
+// Leader answers, Raft 9.4 and 9.3.
+
+fn peer(node: &Node, id: u64) -> Progress {
+    let peers = node.status().peers;
+    peers.iter().find(|(peer, _)| peer.0 == id).unwrap().1
+}
+
+/// A leader of term 7 with the log of the 9.3 example and its no-op at 11. Its
+/// first round is sent, so the peers' `next` is 11.
+fn leader_of_the_example() -> Node {
+    let terms = [1, 1, 1, 4, 4, 5, 5, 6, 6, 6];
+    let restored = Restored {
+        term: Term(6),
+        entries: terms
+            .iter()
+            .enumerate()
+            .map(|(i, &term)| entry(i as u64 + 1, term))
+            .collect(),
+        ..Restored::default()
     };
+    let mut node = node(3, restored);
+    tick_until_candidate(&mut node);
+    finish(&mut node);
+    node.step(msg(2, 7, granted())).unwrap();
+    finish(&mut node);
+    node
+}
+
+#[test]
+fn an_accepted_answer_raises_match_and_next_and_moves_the_commit() {
+    let mut node = leader();
     let before = Progress {
         next: LogIndex(1),
         matched: LogIndex(0),
@@ -389,14 +412,129 @@ fn a_leader_notes_an_answer_and_moves_neither_match_nor_next() {
     };
     assert_eq!(peer(&node, 2), before);
     node.step(msg(2, 1, accepted(1, 1))).unwrap();
-    node.step(msg(3, 1, rejected(0, 1, 1))).unwrap();
-    let noted = Progress {
+    let after = Progress {
+        next: LogIndex(2),
+        matched: LogIndex(1),
         confirmed: Round(1),
         active: true,
-        ..before
     };
-    assert_eq!((peer(&node, 2), peer(&node, 3)), (noted, noted));
+    assert_eq!(peer(&node, 2), after);
+    // Its own persisted entry and this one are a majority, from the current term.
+    assert_eq!(node.status().commit, LogIndex(1));
+}
+
+#[test]
+fn a_rejection_marks_the_peer_active_and_confirmed() {
+    let mut node = leader();
+    node.step(msg(3, 1, rejected(0, 1, 1))).unwrap();
+    let noted = Progress {
+        next: LogIndex(1),
+        matched: LogIndex(0),
+        confirmed: Round(1),
+        active: true,
+    };
+    assert_eq!(peer(&node, 3), noted);
     assert_eq!(node.status().commit, LogIndex(0));
+}
+
+/// The hint row "our log is too short": no term, so `next` goes to the hint.
+#[test]
+fn a_rejection_with_no_conflict_term_moves_next_to_the_hint() {
+    let mut node = leader_of_the_example();
+    node.step(msg(2, 7, rejected(0, 7, 1))).unwrap();
+    assert_eq!(peer(&node, 2).next, LogIndex(7));
+}
+
+/// The hint row "another term at `prev_index`", for a term the leader lacks.
+#[test]
+fn a_rejection_of_a_term_the_leader_lacks_moves_next_to_the_hint() {
+    let mut node = leader_of_the_example();
+    node.step(msg(2, 7, rejected(3, 7, 1))).unwrap();
+    assert_eq!(peer(&node, 2).next, LogIndex(7));
+}
+
+/// The hint row "another term at `prev_index`", for a term the leader has.
+#[test]
+fn a_rejection_of_a_term_the_leader_has_moves_next_after_its_last_entry() {
+    let mut node = leader_of_the_example();
+    node.step(msg(2, 7, rejected(4, 4, 1))).unwrap();
+    assert_eq!(peer(&node, 2).next, LogIndex(6));
+}
+
+#[test]
+fn a_snapshot_position_counts_as_an_entry_of_its_term() {
+    let restored = Restored {
+        term: Term(3),
+        snapshot: SnapshotMeta {
+            index: LogIndex(5),
+            term: Term(2),
+        },
+        entries: vec![entry(6, 3), entry(7, 3)],
+        ..Restored::default()
+    };
+    let mut node = node(3, restored);
+    tick_until_candidate(&mut node);
+    finish(&mut node);
+    node.step(msg(2, 4, granted())).unwrap();
+    finish(&mut node);
+    assert_eq!(peer(&node, 2).next, LogIndex(8));
+    // Without the snapshot position the leader would have no term 2, and `next`
+    // would go to the hint, 3.
+    node.step(msg(2, 4, rejected(2, 3, 1))).unwrap();
+    assert_eq!(peer(&node, 2).next, LogIndex(6));
+}
+
+/// The example of Raft design 9.3: three messages instead of eight.
+#[test]
+fn the_example_of_9_3_takes_three_messages() {
+    let mut node = leader_of_the_example();
+    node.step(msg(2, 7, rejected(3, 7, 1))).unwrap();
+    assert_eq!(peer(&node, 2).next, LogIndex(7));
+    node.step(msg(2, 7, rejected(2, 4, 1))).unwrap();
+    assert_eq!(peer(&node, 2).next, LogIndex(4));
+    node.step(msg(2, 7, accepted(3, 1))).unwrap();
+    assert_eq!(
+        peer(&node, 2),
+        Progress {
+            next: LogIndex(4),
+            matched: LogIndex(3),
+            confirmed: Round(1),
+            active: true,
+        }
+    );
+    // Entry 3 is from term 1, not from this term, so nothing commits.
+    assert_eq!(node.status().commit, LogIndex(0));
+}
+
+#[test]
+fn a_rejection_never_moves_next_below_match_plus_one() {
+    let mut node = leader_of_the_example();
+    node.step(msg(2, 7, accepted(5, 1))).unwrap();
+    assert_eq!(peer(&node, 2).matched, LogIndex(5));
+    node.step(msg(2, 7, rejected(3, 1, 1))).unwrap();
+    assert_eq!(peer(&node, 2).next, LogIndex(6));
+}
+
+#[test]
+fn a_rejection_never_moves_next_above_where_it_is() {
+    let mut node = leader_of_the_example();
+    node.step(msg(2, 7, rejected(2, 4, 1))).unwrap();
+    assert_eq!(peer(&node, 2).next, LogIndex(4));
+    node.step(msg(2, 7, rejected(0, 9, 1))).unwrap();
+    assert_eq!(peer(&node, 2).next, LogIndex(4));
+}
+
+#[test]
+fn accepted_answers_in_either_order_leave_match_at_the_highest() {
+    for order in [[5, 3], [3, 5]] {
+        let mut node = leader_of_the_example();
+        for match_index in order {
+            node.step(msg(2, 7, accepted(match_index, 1))).unwrap();
+        }
+        assert_eq!(peer(&node, 2).matched, LogIndex(5), "{order:?}");
+        assert_eq!(peer(&node, 2).next, LogIndex(11), "{order:?}");
+        assert_eq!(node.status().commit, LogIndex(0), "{order:?}");
+    }
 }
 
 // The stop (P3, cases 1 and 2). No queued message leaves and every later call fails.
