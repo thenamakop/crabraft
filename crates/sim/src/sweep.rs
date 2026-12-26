@@ -25,6 +25,10 @@ pub struct Env {
     pub ci: bool,
     /// `CRAB_HASHES`: write hash data to files in this folder.
     pub hashes: Option<String>,
+    /// `CRAB_FIRST`: first seed of the nightly sweep, inclusive.
+    pub first: Option<u64>,
+    /// `CRAB_SEEDS`: number of seeds in the nightly sweep.
+    pub seeds: Option<u64>,
 }
 
 impl Env {
@@ -37,7 +41,19 @@ impl Env {
             .map(|seed| seed.parse().expect("CRAB_SEED is a number"));
         let ci = std::env::var_os("CI").is_some();
         let hashes = std::env::var("CRAB_HASHES").ok();
-        Self { seed, ci, hashes }
+        let first = std::env::var("CRAB_FIRST")
+            .ok()
+            .map(|first| first.parse().expect("CRAB_FIRST is a number"));
+        let seeds = std::env::var("CRAB_SEEDS")
+            .ok()
+            .map(|seeds| seeds.parse().expect("CRAB_SEEDS is a number"));
+        Self {
+            seed,
+            ci,
+            hashes,
+            first,
+            seeds,
+        }
     }
 }
 
@@ -188,15 +204,28 @@ pub fn sweep_with(
     promised: &'static [&'static str],
     run: impl Fn(u64, &mut Option<Sim>) -> Result<Outcome, Failure>,
 ) -> Report {
-    let chosen: Vec<u64> = match env.seed {
-        Some(seed) => vec![seed],
-        None => (0..seeds).filter(|seed| seed % PARTS == part).collect(),
+    let chosen: Vec<u64> = match (env.seed, env.first, env.seeds) {
+        (Some(seed), None, None) => vec![seed],
+        (None, Some(first), Some(seeds)) => {
+            // Validate that seeds >= N
+            assert!(seeds >= N, "CRAB_SEEDS must be at least N ({N})");
+            (first..first + seeds)
+                .filter(|seed| seed % PARTS == part)
+                .collect()
+        }
+        (None, None, None) => (0..seeds).filter(|seed| seed % PARTS == part).collect(),
+        _ => panic!("CRAB_FIRST and CRAB_SEEDS must be set together, or neither"),
     };
     let mut report = Report {
         part,
-        expected: match env.seed {
-            Some(_) => 1,
-            None => (seeds + PARTS - 1 - part) / PARTS,
+        expected: match (env.seed, env.first, env.seeds) {
+            (Some(_), None, None) => 1,
+            (None, Some(_), Some(seeds)) => {
+                assert!(seeds >= N, "CRAB_SEEDS must be at least N ({N})");
+                (seeds + PARTS - 1 - part) / PARTS
+            }
+            (None, None, None) => (seeds + PARTS - 1 - part) / PARTS,
+            _ => panic!("CRAB_FIRST and CRAB_SEEDS must be set together, or neither"),
         },
         replay: env.seed.map(|_| env.clone()),
         promised,
@@ -235,7 +264,7 @@ pub fn sweep_with(
         if env.hashes.is_some()
             && let Some(sim) = &sim
         {
-            hash_lines.push(format!("{seed}, {:016x}, 0, 0", sim.trace().hash()));
+            hash_lines.push(format!("{seed} 0x{:016x} none 0", sim.trace().hash()));
         }
         if let (Some(_), Some(sim)) = (env.seed, &sim) {
             let name = format!("seed-{seed}.txt");
@@ -250,8 +279,9 @@ pub fn sweep_with(
     }
 
     if let Some(folder) = &env.hashes {
-        let path = format!("{folder}/part-{part}.txt");
-        let _ = trace_file::write(&path, &hash_lines.join("\n"));
+        let path = format!("{folder}/sweep_{part}.txt");
+        let _ = trace_file::write(&path, &hash_lines.join("\n"))
+            .expect("the hash file of CRAB_HASHES could not be written");
     }
 
     report

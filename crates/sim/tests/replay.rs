@@ -4,13 +4,15 @@ use crabraft_core::NodeId;
 use crabraft_sim::checks::{Property, Row, Violation};
 use crabraft_sim::schedule::{Entry, Fault, Target};
 use crabraft_sim::settings::{Settings, TICK};
-use crabraft_sim::sweep::{Env, Report, sweep_with};
+use crabraft_sim::sweep::{Env, N, Report, sweep_with};
 use crabraft_sim::{Failure, Limit, Outcome, Plant, Sim, run_into, trace_file};
 
 const SWEEP: Env = Env {
     seed: None,
     ci: false,
     hashes: None,
+    first: None,
+    seeds: None,
 };
 
 fn text(report: &Report) -> String {
@@ -169,6 +171,8 @@ fn a_replay_runs_one_seed_and_says_so() {
         seed: Some(7),
         ci: false,
         hashes: None,
+        first: None,
+        seeds: None,
     };
     let seen = std::cell::RefCell::new(Vec::new());
     let report = sweep_with(0, 1000, &env, &[], |seed, slot| {
@@ -186,6 +190,8 @@ fn a_replay_fails_in_ci() {
         seed: Some(7),
         ci: true,
         hashes: None,
+        first: None,
+        seeds: None,
     };
     let report = sweep_with(0, 1000, &env, &[], run_into);
     assert!(!report.passed());
@@ -198,6 +204,8 @@ fn a_replay_writes_the_trace_and_names_it() {
         seed: Some(11),
         ci: false,
         hashes: None,
+        first: None,
+        seeds: None,
     };
     let report = sweep_with(0, 1000, &env, &[], run_into);
     let path = report.trace_file.clone().unwrap();
@@ -238,4 +246,178 @@ fn a_broken_property_in_the_sweep_prints_its_report() {
     assert!(text.contains("step Send"), "{text}");
     assert!(text.contains("full trace: "), "{text}");
     assert_both_replay_lines(&text);
+}
+
+/// Where the hash files land, as `trace_file` sees the target folder.
+fn hash_file(folder: &str, part: u64) -> String {
+    let target = std::env::var("CARGO_TARGET_DIR")
+        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../target").to_owned());
+    format!("{target}/traces/{folder}/sweep_{part}.txt")
+}
+
+#[test]
+fn the_hash_file_has_one_line_per_run() {
+    let env = Env {
+        hashes: Some("replay-hash-test".to_owned()),
+        ..Default::default()
+    };
+    let report = sweep_with(0, 12, &env, &[], run_into);
+    assert!(report.passed(), "{}", text(&report));
+    let written = trace_file::read(&hash_file("replay-hash-test", 0)).unwrap();
+    let mut lines = written.lines();
+    for seed in [0u64, 4, 8] {
+        let mut slot = None;
+        run_into(seed, &mut slot).unwrap();
+        let expected = format!("{seed} 0x{:016x} none 0", slot.unwrap().trace().hash());
+        assert_eq!(lines.next(), Some(expected.as_str()));
+    }
+    assert_eq!(lines.next(), None);
+}
+
+#[test]
+fn a_run_that_fails_still_writes_its_hash_line() {
+    let env = Env {
+        hashes: Some("replay-hash-fail".to_owned()),
+        ..Default::default()
+    };
+    let report = sweep_with(1, 4, &env, &[], broken(|sim| sim.max_events = 5));
+    assert_eq!(report.failures, [(1, Failure::MaxEvents(Limit::Queue, 5))]);
+    let mut sim = Sim::new(1, Settings::script(3)).unwrap();
+    sim.max_events = 5;
+    let _ = sim.run_until(10 * TICK, |_| false);
+    let expected = format!("1 0x{:016x} none 0", sim.trace().hash());
+    let written = trace_file::read(&hash_file("replay-hash-fail", 1)).unwrap();
+    assert_eq!(written, expected);
+}
+
+#[test]
+fn a_nightly_sweep_takes_the_right_seeds_of_each_part() {
+    // The nightly run starts at 2^32 + 5.
+    let env = Env {
+        first: Some(4_294_967_301),
+        seeds: Some(N),
+        ..Default::default()
+    };
+    let firsts: [u64; 4] = [4_294_967_304, 4_294_967_301, 4_294_967_302, 4_294_967_303];
+    let (step, count) = (4, 6_700);
+    for (part, &first) in (0..4u64).zip(firsts.iter()) {
+        let seen = std::cell::RefCell::new(Vec::new());
+        let report = sweep_with(part, 0, &env, &[], |seed, _| {
+            seen.borrow_mut().push(seed);
+            Ok(Outcome {
+                leader_elected: false,
+            })
+        });
+        let seen = seen.borrow();
+        assert_eq!(
+            seen.first().copied(),
+            Some(first),
+            "the first seed of part {part}"
+        );
+        assert_eq!(
+            seen.last().copied(),
+            Some(first + step * (count - 1)),
+            "the last seed of part {part}"
+        );
+        assert_eq!(seen.len(), usize::try_from(count).unwrap());
+        assert_eq!(report.expected, count);
+        assert!(report.passed(), "{}", text(&report));
+    }
+}
+
+#[test]
+#[should_panic(expected = "CRAB_FIRST and CRAB_SEEDS must be set together, or neither")]
+fn only_a_first_seed_is_refused() {
+    let env = Env {
+        first: Some(5),
+        ..Default::default()
+    };
+    let _ = sweep_with(0, 0, &env, &[], |_, _| {
+        Ok(Outcome {
+            leader_elected: false,
+        })
+    });
+}
+
+#[test]
+#[should_panic(expected = "CRAB_FIRST and CRAB_SEEDS must be set together, or neither")]
+fn only_a_seed_count_is_refused() {
+    let env = Env {
+        seeds: Some(100),
+        ..Default::default()
+    };
+    let _ = sweep_with(0, 0, &env, &[], |_, _| {
+        Ok(Outcome {
+            leader_elected: false,
+        })
+    });
+}
+
+#[test]
+#[should_panic(expected = "CRAB_SEEDS must be at least N")]
+fn a_nightly_sweep_with_too_few_seeds_is_refused() {
+    let env = Env {
+        first: Some(5),
+        seeds: Some(N - 1),
+        ..Default::default()
+    };
+    let _ = sweep_with(0, 0, &env, &[], |_, _| {
+        Ok(Outcome {
+            leader_elected: false,
+        })
+    });
+}
+
+#[test]
+fn the_replay_line_of_a_nightly_seed_names_its_part() {
+    let env = Env {
+        first: Some(4_294_967_301),
+        seeds: Some(N),
+        ..Default::default()
+    };
+    let failing = 4_294_967_301;
+    let artificial = Failure::Start {
+        node: 1,
+        error: "artificial".to_owned(),
+    };
+    let kept = artificial.clone();
+    let report = sweep_with(1, 0, &env, &[], move |seed, _| {
+        if seed == failing {
+            Err(artificial.clone())
+        } else {
+            Ok(Outcome {
+                leader_elected: false,
+            })
+        }
+    });
+    assert_eq!(report.failures, [(failing, kept)]);
+    let text = text(&report);
+    let line = "cargo nextest run -p crabraft-sim --locked -E 'test(=sweep_1)'";
+    assert!(
+        text.contains(&format!("\nCRAB_SEED={failing} {line}")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("\n$env:CRAB_SEED={failing}; {line}")),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_replay_runs_a_nightly_seed() {
+    // Seed 4294967305 is in the nightly range and is not one of part 0.
+    let env = Env {
+        seed: Some(4_294_967_305),
+        ..Default::default()
+    };
+    let seen = std::cell::RefCell::new(Vec::new());
+    let report = sweep_with(0, 0, &env, &[], |seed, _| {
+        seen.borrow_mut().push(seed);
+        Ok(Outcome {
+            leader_elected: false,
+        })
+    });
+    assert_eq!(*seen.borrow(), [4_294_967_305]);
+    assert!(report.passed(), "{}", text(&report));
+    assert_eq!(report.lines().last().unwrap(), "1 seed replayed, no sweep");
 }

@@ -14,8 +14,10 @@ pub fn write(name: &str, text: &str) -> io::Result<String> {
     let target = std::env::var("CARGO_TARGET_DIR")
         .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../target").to_owned());
     let folder = format!("{target}/traces");
-    std::fs::create_dir_all(&folder)?;
     let path = format!("{folder}/{name}").replace('\\', "/");
+    if let Some(parent) = std::path::Path::new(&path).parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     std::fs::write(&path, text)?;
     Ok(path)
 }
