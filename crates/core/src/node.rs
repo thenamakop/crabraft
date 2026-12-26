@@ -92,7 +92,7 @@ pub struct Node {
     pub(crate) leader: Option<NodeId>,
     pub(crate) commit: LogIndex,
     applied: LogIndex,
-    persisted: LogIndex,
+    pub(crate) persisted: LogIndex,
     pub(crate) elapsed: u64,
     timeout: u64,
     pub(crate) votes: BTreeSet<NodeId>,

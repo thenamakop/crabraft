@@ -245,11 +245,12 @@ impl Node {
             Body::AppendEntries {
                 prev_index,
                 prev_term,
+                ref entries,
+                commit,
                 round,
-                ..
             } => {
                 self.follow(from)?;
-                self.check_previous(from, prev_index, prev_term, round);
+                self.append_from(from, prev_index, prev_term, entries, commit, round);
             }
             // Installing comes with snapshots. Until then the sender only leads.
             Body::InstallSnapshot { .. } => self.follow(from)?,
@@ -369,41 +370,100 @@ impl Node {
         Ok(())
     }
 
-    /// Raft design 9.2, point 1. The entries are not taken yet, so the answer claims nothing
-    /// above `prev_index`.
-    fn check_previous(
+    /// Raft design 9.2. `prev_index` is checked first; then the entries are taken in
+    /// order; then the commit index moves by 10.3. The answer is `covered`, the end of
+    /// what the message reached.
+    fn append_from(
         &mut self,
         leader: crate::types::NodeId,
         prev_index: LogIndex,
         prev_term: Term,
+        entries: &[Entry],
+        commit: LogIndex,
         round: Round,
     ) {
         let snapshot = self.log.snapshot().index;
-        let outcome = match self.log.term_at(prev_index) {
-            _ if prev_index < snapshot => AppendOutcome::Accepted {
-                match_index: snapshot,
-                round,
-            },
-            Some(term) if term == prev_term => AppendOutcome::Accepted {
-                match_index: prev_index,
-                round,
-            },
-            Some(term) => {
-                let first = self.log.first_of(term);
-                let above_commit = LogIndex(self.commit.0.saturating_add(1));
-                AppendOutcome::Rejected {
-                    conflict_term: term,
-                    conflict_index: first.max(above_commit),
-                    round,
+        let start = if prev_index < snapshot {
+            snapshot
+        } else if prev_index > self.log.last_index() {
+            // Our log is too short. Nothing is taken.
+            return self.reject(leader, prev_index, prev_term, round);
+        } else if let Some(term) = self.log.term_at(prev_index)
+            && term != prev_term
+        {
+            // A real conflict at the starting point.
+            return self.reject(leader, prev_index, prev_term, round);
+        } else {
+            prev_index
+        };
+        // Point 2: go through the entries in order. They continue without gaps from
+        // `prev_index` (Raft design 6.2), so once one is taken, the rest are, too.
+        for (offset, entry) in entries.iter().enumerate() {
+            if entry.index <= start {
+                continue;
+            }
+            match self.log.term_at(entry.index) {
+                Some(term) if term == entry.term => {}
+                Some(_) => {
+                    // A real conflict. This entry and everything after it are removed,
+                    // and `persisted` lowers with them (Raft design 7.3).
+                    let keep =
+                        usize::try_from(entry.index.0.saturating_sub(snapshot.0.saturating_add(1)))
+                            .unwrap_or_default();
+                    self.log.entries.truncate(keep);
+                    self.persisted = self
+                        .persisted
+                        .min(LogIndex(entry.index.0.saturating_sub(1)));
+                    self.log
+                        .entries
+                        .extend(entries.iter().skip(offset).cloned());
+                    break;
+                }
+                None => {
+                    // Beyond our last index. Append this entry and the rest, in order.
+                    self.log
+                        .entries
+                        .extend(entries.iter().skip(offset).cloned());
+                    break;
                 }
             }
-            None => AppendOutcome::Rejected {
-                conflict_term: Term(0),
-                conflict_index: LogIndex(self.log.last_index().0.saturating_add(1)),
+        }
+        // Point 3: what the message covers, at least the snapshot.
+        let covered = LogIndex(prev_index.0.saturating_add(entries.len() as u64)).max(snapshot);
+        // Point 4: the commit index never goes down (Raft design 10.3).
+        self.commit = self.commit.max(commit.min(covered));
+        // Point 5.
+        self.send(
+            leader,
+            Body::AppendReply(AppendOutcome::Accepted {
+                match_index: covered,
                 round,
-            },
+            }),
+        );
+    }
+
+    /// The message says something we cannot take: a hint that moves the leader's `next`
+    /// (Raft design 9.3), clamped above the commit index.
+    fn reject(
+        &mut self,
+        leader: crate::types::NodeId,
+        prev_index: LogIndex,
+        _prev_term: Term,
+        round: Round,
+    ) {
+        let (conflict_term, first) = match self.log.term_at(prev_index) {
+            Some(term) => (term, self.log.first_of(term)),
+            _ => (Term(0), LogIndex(self.log.last_index().0.saturating_add(1))),
         };
-        self.send(leader, Body::AppendReply(outcome));
+        let hint = first.max(LogIndex(self.commit.0.saturating_add(1)));
+        self.send(
+            leader,
+            Body::AppendReply(AppendOutcome::Rejected {
+                conflict_term,
+                conflict_index: hint,
+                round,
+            }),
+        );
     }
 
     /// Raft design 9.4, step 1.

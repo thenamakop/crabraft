@@ -637,16 +637,24 @@ fn a_vote_only_for_a_log_that_is_at_least_as_up_to_date() {
     }
 }
 
-// `AppendEntries` until ticket 13: the check of `prev_index` (Raft design 9.2, point 1).
+// `AppendEntries`, Raft 9.2: a conflict at `prev_index` removes the old entry
+// and everything after it, appends the message's entries, moves the commit to
+// the message's commit and answers the end of the message.
 
 #[test]
-fn a_known_prev_index_is_accepted_and_nothing_above_it_is_claimed() {
+fn a_conflict_at_prev_index_replaces_the_entries_and_moves_the_commit() {
     let mut node = follower(2, &[(1, 1), (2, 1)]);
     let body = append(1, 1, vec![entry(2, 2), entry(3, 2)], 3, 7);
     node.step(msg(2, 2, body)).unwrap();
-    assert_eq!(reply(&mut node), (2, 2, accepted(1, 7)));
-    assert_eq!(node.log().entries(), [entry(1, 1), entry(2, 1)]);
-    assert_eq!(node.status().commit, LogIndex(0));
+    assert_eq!(
+        node.log().entries(),
+        [entry(1, 1), entry(2, 2), entry(3, 2)]
+    );
+    // It dropped to the index just before the replaced entry, and is raised only in
+    // advance.
+    assert_eq!(node.status().persisted, LogIndex(1));
+    assert_eq!(node.status().commit, LogIndex(3));
+    assert_eq!(reply(&mut node), (2, 2, accepted(3, 7)));
 }
 
 fn with_snapshot_at_5() -> Node {
@@ -657,6 +665,19 @@ fn with_snapshot_at_5() -> Node {
             term: Term(2),
         },
         entries: vec![entry(6, 2), entry(7, 2)],
+        ..Restored::default()
+    };
+    node(3, restored)
+}
+
+fn with_snapshot_at_10() -> Node {
+    let restored = Restored {
+        term: Term(5),
+        snapshot: SnapshotMeta {
+            index: LogIndex(10),
+            term: Term(4),
+        },
+        entries: vec![entry(11, 4), entry(12, 4)],
         ..Restored::default()
     };
     node(3, restored)
@@ -689,6 +710,157 @@ fn a_rejection_does_not_point_into_what_is_committed() {
     let mut node = with_snapshot_at_5();
     node.step(msg(2, 3, append(7, 3, vec![], 0, 1))).unwrap();
     assert_eq!(reply(&mut node), (2, 3, rejected(2, 6, 1)));
+}
+
+// Entries beyond the log are appended, in order.
+
+#[test]
+fn entries_beyond_the_log_are_appended() {
+    let mut node = follower(1, &[(1, 1)]);
+    node.step(msg(2, 1, append(1, 1, vec![entry(2, 1)], 0, 1)))
+        .unwrap();
+    assert_eq!(node.log().entries(), [entry(1, 1), entry(2, 1)]);
+    // Appending raises it only in advance, so it stays at its start.
+    assert_eq!(node.status().persisted, LogIndex(1));
+    assert_eq!(node.status().commit, LogIndex(0));
+    assert_eq!(reply(&mut node), (2, 1, accepted(2, 1)));
+}
+
+#[test]
+fn an_entry_that_is_already_there_is_skipped() {
+    let mut node = follower(1, &[(1, 1), (2, 1)]);
+    node.step(msg(2, 1, append(1, 1, vec![entry(2, 1)], 0, 1)))
+        .unwrap();
+    assert_eq!(node.log().entries(), [entry(1, 1), entry(2, 1)]);
+    assert_eq!(node.status().persisted, LogIndex(2));
+    assert_eq!(reply(&mut node), (2, 1, accepted(2, 1)));
+}
+
+// A real conflict removes the entry and everything after it, and lowers
+// persisted.
+
+#[test]
+fn a_conflict_removes_the_entry_and_everything_after_it() {
+    let mut node = follower(1, &[(1, 1), (2, 1), (3, 2), (4, 2)]);
+    node.step(msg(2, 1, append(2, 1, vec![entry(3, 1)], 0, 1)))
+        .unwrap();
+    assert_eq!(
+        node.log().entries(),
+        [entry(1, 1), entry(2, 1), entry(3, 1)]
+    );
+    // It dropped to the index just before the first replaced entry.
+    assert_eq!(node.status().persisted, LogIndex(2));
+    assert_eq!(reply(&mut node), (2, 1, accepted(3, 1)));
+}
+
+// A late message that stops before the end removes nothing: entry 5 stays,
+// and the answer is 4, not 5.
+
+#[test]
+fn a_shorter_late_message_removes_nothing() {
+    let mut node = follower(1, &[(1, 1), (2, 1), (3, 1), (4, 1), (5, 1)]);
+    node.step(msg(2, 1, append(3, 1, vec![entry(4, 1)], 0, 1)))
+        .unwrap();
+    let kept = [
+        entry(1, 1),
+        entry(2, 1),
+        entry(3, 1),
+        entry(4, 1),
+        entry(5, 1),
+    ];
+    assert_eq!(node.log().entries(), kept);
+    assert_eq!(node.status().persisted, LogIndex(5));
+    assert_eq!(reply(&mut node), (2, 1, accepted(4, 1)));
+}
+
+// covered is the end of what the message reached, not the end of the log.
+
+#[test]
+fn covered_is_not_the_end_of_the_log() {
+    let mut node = follower(1, &[(1, 1), (2, 1), (3, 1), (4, 1), (5, 5)]);
+    node.step(msg(2, 1, append(4, 1, vec![], 0, 1))).unwrap();
+    let kept = [
+        entry(1, 1),
+        entry(2, 1),
+        entry(3, 1),
+        entry(4, 1),
+        entry(5, 5),
+    ];
+    assert_eq!(node.log().entries(), kept);
+    assert_eq!(reply(&mut node), (2, 1, accepted(4, 1)));
+}
+
+// The commit index is the minimum of the message's and covered, and it never
+// goes down.
+
+#[test]
+fn the_commit_index_is_the_minimum_and_never_goes_down() {
+    let mut node = follower(1, &[(1, 1), (2, 1), (3, 1)]);
+    node.step(msg(2, 1, append(3, 1, vec![], 3, 1))).unwrap();
+    assert_eq!(node.status().commit, LogIndex(3));
+    assert_eq!(reply(&mut node), (2, 1, accepted(3, 1)));
+    node.step(msg(2, 1, append(2, 1, vec![entry(3, 1)], 0, 1)))
+        .unwrap();
+    assert_eq!(node.status().commit, LogIndex(3));
+    assert_eq!(reply(&mut node), (2, 1, accepted(3, 1)));
+}
+
+// The example of 10.3: the leader of term 3 has 1:1, 2:2 and 3:3, its commit
+// is 3, and it sends a heartbeat with `prev_index` 2, term 2, commit 3. The
+// follower's leftover 3:2 keeps the commit at the end of the message, not at
+// the end of its log.
+
+#[test]
+fn a_leftover_entry_holds_the_commit_at_the_end_of_the_message() {
+    let mut node = follower(1, &[(1, 1), (2, 2), (3, 2)]);
+    node.step(msg(2, 3, append(2, 2, vec![], 3, 1))).unwrap();
+    assert_eq!(node.status().commit, LogIndex(2));
+    assert_eq!(
+        node.log().entries(),
+        [entry(1, 1), entry(2, 2), entry(3, 2)]
+    );
+    assert_eq!(reply(&mut node), (2, 3, accepted(2, 1)));
+}
+
+// prev_index below the snapshot: entries up to the snapshot are skipped, the
+// rest are handled as usual, and the answer is at least the snapshot index.
+
+#[test]
+fn a_prev_index_below_the_snapshot_skips_to_the_snapshot() {
+    let mut node = with_snapshot_at_10();
+    node.step(msg(
+        2,
+        5,
+        append(
+            7,
+            4,
+            vec![
+                entry(8, 4),
+                entry(9, 4),
+                entry(10, 4),
+                entry(11, 4),
+                entry(12, 4),
+            ],
+            0,
+            1,
+        ),
+    ))
+    .unwrap();
+    assert_eq!(node.log().entries(), [entry(11, 4), entry(12, 4)]);
+    assert_eq!(reply(&mut node), (2, 5, accepted(12, 1)));
+}
+
+#[test]
+fn a_prev_index_below_the_snapshot_with_nothing_left_answers_the_snapshot() {
+    let mut node = with_snapshot_at_10();
+    node.step(msg(
+        2,
+        5,
+        append(7, 4, vec![entry(8, 4), entry(9, 4)], 0, 1),
+    ))
+    .unwrap();
+    assert_eq!(node.log().entries(), [entry(11, 4), entry(12, 4)]);
+    assert_eq!(reply(&mut node), (2, 5, accepted(10, 1)));
 }
 
 // Heartbeats and proposals.
