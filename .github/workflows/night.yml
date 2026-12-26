@@ -1,0 +1,64 @@
+# Every night the sweep runs on both systems with new seeds, and the two
+# systems must agree on every hash. Sim 14.3.
+name: night
+
+on:
+  schedule:
+    - cron: "37 20 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  sweep:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      # With no arguments this installs the toolchain from rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: The first seed of this nightly run
+        run: echo "the nightly sweep starts at seed ${{ 4294967296 + github.run_number * 107200 }}"
+      # M = 107200 seeds, from 2^32 + the run number times M; the sweep fails
+      # if M were below the full sweep, so a forgotten variable can never
+      # make a sweep smaller.
+      - name: Run the nightly sweep
+        env:
+          CRAB_HASHES: sweep
+          CRAB_FIRST: ${{ 4294967296 + github.run_number * 107200 }}
+          CRAB_SEEDS: "107200"
+        run: cargo nextest run -p crabraft-sim --locked -E 'binary(sweep)'
+      # The hash files of the sweep, one artifact per system.
+      - uses: actions/upload-artifact@v7
+        if: success()
+        with:
+          name: nightly-hashes-${{ matrix.os }}
+          path: target/traces/sweep
+
+  compare:
+    needs: sweep
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: nightly-hashes-ubuntu-latest
+          path: hashes-ubuntu
+      - uses: actions/download-artifact@v8
+        with:
+          name: nightly-hashes-windows-latest
+          path: hashes-windows
+      - name: The first seed of this nightly run
+        run: echo "the nightly sweep started at seed ${{ 4294967296 + github.run_number * 107200 }}"
+      - name: Compare the hash files of the two systems
+        run: python3 .github/scripts/compare_hashes.py hashes-ubuntu hashes-windows ${{ 4294967296 + github.run_number * 107200 }} 107200

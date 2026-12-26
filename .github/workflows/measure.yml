@@ -1,0 +1,41 @@
+# By hand only: three measured runs of the sweep, on each system, to keep an
+# eye on its wall time. The report lines in the log carry the two largest
+# numbers of events.
+name: measure
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      # With no arguments this installs the toolchain from rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      # The default profile shows the report lines of a passing sweep, so the
+      # two largest numbers of events of each run are in the log.
+      - name: Three measured runs
+        shell: bash
+        run: |
+          for i in 1 2 3; do
+            start=$(date +%s%N)
+            cargo nextest run -p crabraft-sim --locked -E 'binary(sweep)'
+            end=$(date +%s%N)
+            awk -v s="$start" -v e="$end" -v i="$i" \
+              'BEGIN {
+                t = (e - s) / 1e9
+                printf "run %d: %.1f s, %.1f seeds per second\n", i, t, 26800 / t
+              }'
+          done
