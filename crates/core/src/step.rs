@@ -250,7 +250,7 @@ impl Node {
                 round,
             } => {
                 self.follow(from)?;
-                self.append_from(from, prev_index, prev_term, entries, commit, round);
+                self.append_from(from, prev_index, prev_term, entries, commit, round)?;
             }
             // Installing comes with snapshots. Until then the sender only leads.
             Body::InstallSnapshot { .. } => self.follow(from)?,
@@ -381,18 +381,29 @@ impl Node {
         entries: &[Entry],
         commit: LogIndex,
         round: Round,
-    ) {
+    ) -> Result<(), Error> {
         let snapshot = self.log.snapshot().index;
         let start = if prev_index < snapshot {
             snapshot
         } else if prev_index > self.log.last_index() {
             // Our log is too short. Nothing is taken.
-            return self.reject(leader, prev_index, prev_term, round);
+            self.reject(leader, prev_index, prev_term, round);
+            return Ok(());
         } else if let Some(term) = self.log.term_at(prev_index)
             && term != prev_term
         {
+            // Raft design 6.3 case 3: a prev_term that differs from a committed entry stops us.
+            if prev_index <= self.commit {
+                let error = self.stop(StopReason::CommittedConflict {
+                    index: prev_index,
+                    expected: term,
+                    other: prev_term,
+                });
+                return Err(error);
+            }
             // A real conflict at the starting point.
-            return self.reject(leader, prev_index, prev_term, round);
+            self.reject(leader, prev_index, prev_term, round);
+            return Ok(());
         } else {
             prev_index
         };
@@ -404,7 +415,16 @@ impl Node {
             }
             match self.log.term_at(entry.index) {
                 Some(term) if term == entry.term => {}
-                Some(_) => {
+                Some(term) => {
+                    // Raft design 6.3 case 3: an entry that differs from a committed one stops us.
+                    if entry.index <= self.commit {
+                        let error = self.stop(StopReason::CommittedConflict {
+                            index: entry.index,
+                            expected: term,
+                            other: entry.term,
+                        });
+                        return Err(error);
+                    }
                     // A real conflict. This entry and everything after it are removed,
                     // and `persisted` lowers with them (Raft design 7.3).
                     let keep =
@@ -440,6 +460,7 @@ impl Node {
                 round,
             }),
         );
+        Ok(())
     }
 
     /// The message says something we cannot take: a hint that moves the leader's `next`

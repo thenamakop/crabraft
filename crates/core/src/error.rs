@@ -1,4 +1,4 @@
-use crate::types::{NodeId, Term};
+use crate::types::{LogIndex, NodeId, Term};
 
 /// Why the core stopped for good.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -15,6 +15,16 @@ pub enum StopReason {
         term: Term,
         leader: NodeId,
         other: NodeId,
+    },
+    /// An entry or a `prev_term` differs from an entry we have committed, at the same
+    /// index (Raft design 6.3, case 3).
+    #[error(
+        "the entry committed at {index:?} has term {expected:?}, but the message says {other:?}"
+    )]
+    CommittedConflict {
+        index: LogIndex,
+        expected: Term,
+        other: Term,
     },
 }
 

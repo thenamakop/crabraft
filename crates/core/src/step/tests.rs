@@ -438,6 +438,54 @@ fn p3_case_2_a_second_leader_of_a_term() {
     }
 }
 
+#[test]
+fn p3_case_3_prev_term_differs_from_committed_entry() {
+    let mut node = follower(1, &[(1, 1), (2, 1)]);
+    // Advance commit to 2 via valid append message
+    node.step(msg(
+        2,
+        1,
+        append(0, 0, vec![entry(1, 1), entry(2, 1)], 2, 1),
+    ))
+    .unwrap();
+    let _ = node.ready().unwrap();
+    node.advance().unwrap();
+    node.step(msg(2, 1, heartbeat())).unwrap(); // A reply is queued.
+
+    // Now a leader in term 2 sends prev_index=2, prev_term=2 (committed index 2 has term 1)
+    let message = msg(2, 2, append(2, 2, vec![], 2, 1));
+    let reason = StopReason::CommittedConflict {
+        index: LogIndex(2),
+        expected: Term(1),
+        other: Term(2),
+    };
+    stops(node, message, reason);
+}
+
+#[test]
+fn p3_case_3_entry_in_message_differs_from_committed_entry() {
+    let mut node = follower(1, &[(1, 1), (2, 1)]);
+    // Advance commit to 2 via valid append message
+    node.step(msg(
+        2,
+        1,
+        append(0, 0, vec![entry(1, 1), entry(2, 1)], 2, 1),
+    ))
+    .unwrap();
+    let _ = node.ready().unwrap();
+    node.advance().unwrap();
+    node.step(msg(2, 1, heartbeat())).unwrap(); // A reply is queued.
+
+    // Now a leader in term 2 sends entries where index 2 has term 2 (committed is term 1)
+    let message = msg(2, 2, append(0, 0, vec![entry(1, 1), entry(2, 2)], 2, 1));
+    let reason = StopReason::CommittedConflict {
+        index: LogIndex(2),
+        expected: Term(1),
+        other: Term(2),
+    };
+    stops(node, message, reason);
+}
+
 // Malformed messages. A later term doesn't count either.
 
 fn malformed_at_follower(body: Body) {

@@ -310,6 +310,7 @@ fn result_of(fed: Fed) -> u8 {
         Fed::Stopped(StopReason::Overflow) => 9,
         Fed::Stopped(StopReason::LeaderHeardAnother { .. }) => 10,
         Fed::Stopped(StopReason::TwoLeaders { .. }) => 11,
+        Fed::Stopped(StopReason::CommittedConflict { .. }) => 13,
     }
 }
 
@@ -1313,6 +1314,14 @@ mod tests {
                 11,
             ),
             (Fed::Ignored(Reason::LeaderAlive), 12),
+            (
+                stopped(StopReason::CommittedConflict {
+                    index: LogIndex(1),
+                    expected: Term(1),
+                    other: Term(2),
+                }),
+                13,
+            ),
         ];
         for (fed, number) in all {
             assert_eq!(result_of(fed), number, "{fed:?}");
