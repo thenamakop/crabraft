@@ -353,8 +353,23 @@ impl Node {
             }
             Stage::Answer => {
                 for entry in &ready.committed {
+                    // The write proposed at this index under this entry's term gets the state
+                    // machine's answer.
                     if let Some(request) = self.waiting.remove(&(entry.index, entry.term)) {
                         exit.answer(request, Answer::Applied);
+                    }
+                    // A write proposed at this index under another term was replaced by a
+                    // later leader: its outcome is unknown (Raft 11.4).
+                    let replaced: Vec<_> = self
+                        .waiting
+                        .keys()
+                        .copied()
+                        .filter(|(index, term)| *index == entry.index && *term != entry.term)
+                        .collect();
+                    for key in replaced {
+                        if let Some(request) = self.waiting.remove(&key) {
+                            exit.answer(request, Answer::Unknown);
+                        }
                     }
                 }
                 (Step::Answer, Stage::Advance)
@@ -419,6 +434,20 @@ mod tests {
         }
     }
 
+    /// Keeps the answers, by request.
+    #[derive(Default)]
+    struct Answers {
+        requests: BTreeMap<RequestId, Answer>,
+    }
+
+    impl Exit for Answers {
+        fn send(&mut self, _: Message) {}
+
+        fn answer(&mut self, request: RequestId, answer: Answer) {
+            self.requests.insert(request, answer);
+        }
+    }
+
     fn started() -> Node {
         let config = Config {
             id: NodeId(1),
@@ -448,6 +477,20 @@ mod tests {
         assert_eq!(node.step(&mut sink), end);
         assert_eq!(node.step(&mut sink), end);
         assert_eq!(sink.0, 0);
+    }
+
+    /// A node of a one-node cluster.
+    fn lone() -> Node {
+        let config = Config {
+            id: NodeId(1),
+            members: vec![NodeId(1)],
+            election_ticks: 10,
+            heartbeat_ticks: 1,
+            stability_checks: false,
+            max_batch_bytes: MAX_COMMAND_BYTES + ENTRY_OVERHEAD,
+            max_batch_entries: 1024,
+        };
+        Node::start(create(), config, 7).unwrap()
     }
 
     #[test]
@@ -506,5 +549,37 @@ mod tests {
         node.tick();
         node.turn = Turn::Inputs(1);
         assert_eq!(node.step(&mut Sink::default()), Step::Feed(Fed::Done));
+    }
+
+    /// Another entry applied at the index of a waiting write: the client is told *unknown*
+    /// (Raft 11.4).
+    #[test]
+    fn another_entry_applied_at_the_index_tells_the_client_unknown() {
+        let mut node = lone();
+        let mut answers = Answers::default();
+        // The lone node elects itself and commits its Noop.
+        for _ in 0..20 {
+            node.tick();
+            while node.step(&mut answers) != Step::Idle {}
+        }
+        assert_eq!(node.status().role, Role::Leader);
+        node.enqueue(Input::Propose {
+            request: RequestId(1),
+            command: vec![9],
+        });
+        loop {
+            if matches!(node.step(&mut answers), Step::Feed(Fed::Done)) {
+                break;
+            }
+        }
+        // The write waits under the place `propose` gave it.
+        let (index, _) = node.waiting.keys().next().copied().unwrap();
+        // A write at the same index under a later term, as a replaced entry would be:
+        // when the earlier entry applies, this client is told the outcome is unknown.
+        node.waiting.insert((index, Term(9)), RequestId(2));
+        while node.step(&mut answers) != Step::Idle {}
+        let got = answers.requests;
+        assert_eq!(got.get(&RequestId(1)), Some(&Answer::Applied));
+        assert_eq!(got.get(&RequestId(2)), Some(&Answer::Unknown));
     }
 }
