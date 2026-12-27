@@ -42,6 +42,7 @@ pub fn run(seed: u64) -> Result<Outcome, Failure> {
 pub fn run_into(seed: u64, slot: &mut Option<Sim>) -> Result<Outcome, Failure> {
     let settings = Settings::draw(seed);
     let schedule = schedule::draw(seed, &settings);
-    slot.insert(Sim::with_schedule(seed, settings, schedule)?)
-        .play()
+    let mut sim = Sim::with_schedule(seed, settings, schedule)?;
+    sim.seed_commands();
+    slot.insert(sim).play()
 }

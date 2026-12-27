@@ -104,6 +104,8 @@ enum Event {
         node: NodeId,
         entry: u64,
     },
+    /// A run gives one command to the node that leads.
+    Command,
 }
 
 /// What a crash does when it comes.
@@ -193,6 +195,8 @@ pub struct Sim {
     /// The crashes and the requests of a script so far.
     script_crashes: u64,
     script_requests: u64,
+    /// The number of the next command a run gives.
+    commands: u64,
     /// The links that a script has cut, and those whose messages it keeps back.
     script_cuts: BTreeSet<Link>,
     script_holds: BTreeSet<Link>,
@@ -270,6 +274,7 @@ impl Sim {
             ended_by: BTreeMap::new(),
             script_crashes: 0,
             script_requests: 0,
+            commands: 0,
             script_cuts: BTreeSet::new(),
             script_holds: BTreeSet::new(),
             settings,
@@ -387,6 +392,15 @@ impl Sim {
         let ran = self.start_node(node, core_seed, self.period(node))?;
         self.work(node)?;
         Ok(ran)
+    }
+
+    /// Schedules the commands of a run: one every 5,000 units, up to the end of the faulty
+    /// period. Only runs from a seed take this; scripts do not.
+    pub fn seed_commands(&mut self) {
+        let until = self.settings.faulty_ticks * TICK;
+        for at in (5_000..=until).step_by(5_000) {
+            self.push(at, Event::Command);
+        }
     }
 
     /// The checks that ran at the end of the run.
@@ -657,7 +671,6 @@ impl Sim {
         let refused = |error: String| Failure::Start { node: id.0, error };
         let nodes = (1..).map(NodeId).zip(&self.settings.switch);
         let switch = nodes.into_iter().any(|(node, &on)| on && node == id);
-        // The batch limits have no effect yet.
         let config = Config {
             id,
             members: (1..=self.settings.nodes).map(NodeId).collect(),
@@ -665,7 +678,7 @@ impl Sim {
             heartbeat_ticks: self.settings.heartbeat_ticks,
             stability_checks: switch,
             max_batch_bytes: MAX_COMMAND_BYTES + ENTRY_OVERHEAD,
-            max_batch_entries: 1024,
+            max_batch_entries: self.settings.max_batch_entries,
         };
         let slot = self
             .nodes
@@ -852,6 +865,21 @@ impl Sim {
                 }
                 self.write(trace::Event::EntryEnds { entry });
                 self.start_again(node).map(|_| ())
+            }
+            Event::Command => {
+                // Without a leader nothing happens and no number is used.
+                let Some(leader) = self.leader() else {
+                    return Ok(());
+                };
+                let request = RequestId(self.commands);
+                self.commands += 1;
+                // The command is the number of the request, as eight bytes.
+                let command = request.0.to_le_bytes().to_vec();
+                if self.give(leader, Input::Propose { request, command }) {
+                    self.held_back(leader);
+                    self.work(leader)?;
+                }
+                Ok(())
             }
         }
     }
