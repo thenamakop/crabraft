@@ -25,6 +25,14 @@ pub enum Property {
     C1,
     #[error("C4")]
     C4,
+    #[error("Leader Append-Only")]
+    LeaderAppendOnly,
+    #[error("Leader Completeness")]
+    LeaderCompleteness,
+    #[error("Commit order")]
+    CommitOrder,
+    #[error("Order of indexes")]
+    OrderOfIndexes,
 }
 
 /// The row of the table of Sim 9.2, or the end of the run.
@@ -161,7 +169,13 @@ impl Checker {
             ran.push(Property::StoredState);
             stored_state(&At::new(Row::Advance, id, event), before)?;
         }
-        self.after_input(view, Row::Advance, event, ran)
+        let mut ran = self.after_input(view, Row::Advance, event, ran)?;
+        if let Some(view) = self.views.get(&id) {
+            let at = At::new(Row::Advance, id, event);
+            order_of_indexes(&at, view)?;
+            ran.push(Property::OrderOfIndexes);
+        }
+        Ok(ran)
     }
 
     /// The row *Start*.
@@ -199,20 +213,28 @@ impl Checker {
                 self.one_vote(&at, view.durable.term, candidate)?;
             }
             self.logs_match(&at, view)?;
+            Self::leader_append_only(&at, None, view)?;
+            self.leader_completeness(&at, view)?;
+            order_of_indexes(&at, view)?;
+            self.commit_order(&at, None, view)?;
         }
         Ok(vec![
             Property::ElectionSafety,
             Property::OneVotePerTerm,
             Property::LogMatching,
+            Property::LeaderAppendOnly,
+            Property::LeaderCompleteness,
+            Property::OrderOfIndexes,
+            Property::CommitOrder,
         ])
     }
 
     /// The points that the rows *Feed*, *Advance* and *Start* share (Sim 9.2).
     fn after_input(&mut self, view: View, row: Row, event: u64, mut ran: Vec<Property>) -> Checked {
         let at = At::new(row, view.status.id, event);
-        let before = self.views.get(&at.node);
+        let before = self.views.get(&at.node).cloned();
         let new_leader = view.status.role == Role::Leader
-            && before.is_none_or(|old| {
+            && before.as_ref().is_none_or(|old| {
                 old.status.role != Role::Leader || old.status.term != view.status.term
             });
         self.note(&view, event);
@@ -222,6 +244,14 @@ impl Checker {
             ran.push(Property::ElectedByAMajority);
             self.elected(&at, view.status.term)?;
         }
+        ran.push(Property::LeaderAppendOnly);
+        Self::leader_append_only(&at, before.as_ref(), &view)?;
+        ran.push(Property::LogMatching);
+        self.logs_match(&at, &view)?;
+        ran.push(Property::LeaderCompleteness);
+        self.leader_completeness(&at, &view)?;
+        ran.push(Property::CommitOrder);
+        self.commit_order(&at, before.as_ref(), &view)?;
         ran.push(Property::C4);
         counted_only_synced(&at, &view)?;
         self.observed(view);
@@ -262,8 +292,8 @@ impl Checker {
                     // record the committed entry with the leader's term and origin.
                     for entry in &view.entries {
                         let idx = LogIndex(entry.index.0);
-                        // Only record if this index was not committed in the previous view.
-                        if before.status.commit < idx {
+                        // Only record an index that was not committed before and is committed now.
+                        if before.status.commit < idx && idx <= view.status.commit {
                             // Record the committed entry with the leader's term and origin.
                             self.record
                                 .committed
@@ -397,6 +427,142 @@ impl Checker {
         }
         Ok(())
     }
+
+    fn leader_append_only(
+        at: &At,
+        before: Option<&View>,
+        view: &View,
+    ) -> Result<(), Box<Violation>> {
+        let Some(old) = before else {
+            return Ok(());
+        };
+        if old.status.role != Role::Leader
+            || view.status.role != Role::Leader
+            || old.status.term != view.status.term
+        {
+            return Ok(());
+        }
+
+        let old_last = old.entries.last().map_or(old.snapshot.index, |e| e.index);
+        let new_last = view.entries.last().map_or(view.snapshot.index, |e| e.index);
+
+        if new_last < old_last {
+            let expected = format!("last index ≥ {}", old_last.0);
+            let found = format!("last index {}", new_last.0);
+            return Err(at
+                .broken(Property::LeaderAppendOnly, expected, found)
+                .into());
+        }
+
+        let start = old.snapshot.index.0 + 1;
+        let end = old_last.0;
+        for i in start..=end {
+            let idx = LogIndex(i);
+            if idx > view.snapshot.index && idx <= new_last {
+                let old_entry = entry_at(old.snapshot, &old.entries, idx);
+                let new_entry = entry_at(view.snapshot, &view.entries, idx);
+                if old_entry != new_entry {
+                    let expected = format!("entry at index {} unchanged", idx.0);
+                    let found = format!("entry at index {} changed", idx.0);
+                    return Err(at
+                        .broken(Property::LeaderAppendOnly, expected, found)
+                        .into());
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn leader_completeness(&self, at: &At, view: &View) -> Result<(), Box<Violation>> {
+        if view.status.role != Role::Leader {
+            return Ok(());
+        }
+        let term = view.status.term;
+        for (&index, committed) in &self.record.committed {
+            if committed.by_term < term {
+                if index <= view.snapshot.index {
+                    continue;
+                }
+                let current_entry = entry_at(view.snapshot, &view.entries, index);
+                if current_entry != Some(&committed.entry) {
+                    let expected = format!(
+                        "entry at index {} term {} committed by term {}, as leader {} showed at event {}",
+                        index.0,
+                        committed.entry.term.0,
+                        committed.by_term.0,
+                        committed.origin.node.0,
+                        committed.origin.event
+                    );
+                    let found = match current_entry {
+                        Some(e) => format!("index {} term {}", e.index.0, e.term.0),
+                        None => format!("no entry at index {}", index.0),
+                    };
+                    let mut broken = at.broken(Property::LeaderCompleteness, expected, found);
+                    broken.recorded = Some(committed.origin);
+                    return Err(broken.into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_order(
+        &self,
+        at: &At,
+        before: Option<&View>,
+        view: &View,
+    ) -> Result<(), Box<Violation>> {
+        if let Some(old) = before {
+            if view.status.term < old.status.term {
+                let expected = format!("term ≥ {}", old.status.term.0);
+                let found = format!("term {}", view.status.term.0);
+                return Err(at.broken(Property::CommitOrder, expected, found).into());
+            }
+            if view.snapshot.index < old.snapshot.index {
+                let expected = format!("snap.index ≥ {}", old.snapshot.index.0);
+                let found = format!("snap.index {}", view.snapshot.index.0);
+                return Err(at.broken(Property::CommitOrder, expected, found).into());
+            }
+            if view.status.applied < old.status.applied {
+                let expected = format!("applied ≥ {}", old.status.applied.0);
+                let found = format!("applied {}", view.status.applied.0);
+                return Err(at.broken(Property::CommitOrder, expected, found).into());
+            }
+            if view.status.commit < old.status.commit {
+                let expected = format!("commit ≥ {}", old.status.commit.0);
+                let found = format!("commit {}", view.status.commit.0);
+                return Err(at.broken(Property::CommitOrder, expected, found).into());
+            }
+        }
+
+        let view_last = view.entries.last().map_or(view.snapshot.index, |e| e.index);
+
+        for index in 1..=view.status.commit.0 {
+            let idx = LogIndex(index);
+            if idx > view.snapshot.index
+                && idx <= view_last
+                && let Some(committed) = self.record.committed.get(&idx)
+            {
+                let current_entry = entry_at(view.snapshot, &view.entries, idx);
+                if current_entry != Some(&committed.entry) {
+                    let expected = format!(
+                        "committed entry {:?} at index {}, as leader {} showed at event {}",
+                        committed.entry, idx.0, committed.origin.node.0, committed.origin.event
+                    );
+                    let found = match current_entry {
+                        Some(e) => format!("entry {e:?}"),
+                        None => format!("no entry at index {}", idx.0),
+                    };
+                    let mut broken = at.broken(Property::CommitOrder, expected, found);
+                    broken.recorded = Some(committed.origin);
+                    return Err(broken.into());
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 /// Where a check runs.
@@ -469,7 +635,47 @@ fn synced_to(view: &View, last: LogIndex) -> bool {
         })
 }
 
-/// C4: a node counts its own vote and its own entries only after the sync.
+/// Order of indexes: `snap.index ≤ applied ≤ commit ≤ last` and `persisted ≤ last`.
+/// Evaluated after every `advance`.
+fn order_of_indexes(at: &At, view: &View) -> Result<(), Box<Violation>> {
+    let status = &view.status;
+    let snap_index = view.snapshot.index.0;
+    let last_idx = view
+        .entries
+        .last()
+        .map_or(view.snapshot.index.0, |e| e.index.0);
+    let applied = status.applied.0;
+    let commit = status.commit.0;
+    let persisted = status.persisted.0;
+
+    // snap.index ≤ applied ≤ commit ≤ last
+    if snap_index > applied {
+        let expected = format!("snap.index {snap_index} ≤ applied {applied}");
+        let found = format!("applied {applied} < snap.index {snap_index}");
+        return Err(at.broken(Property::OrderOfIndexes, expected, found).into());
+    }
+    if applied > commit {
+        let expected = format!("applied {applied} ≤ commit {commit}");
+        let found = format!("commit {commit} < applied {applied}");
+        return Err(at.broken(Property::OrderOfIndexes, expected, found).into());
+    }
+    if commit > last_idx {
+        let expected = format!("commit {commit} ≤ last {last_idx}");
+        let found = format!("last {last_idx} < commit {commit}");
+        return Err(at.broken(Property::OrderOfIndexes, expected, found).into());
+    }
+
+    // persisted ≤ last
+    if persisted > last_idx {
+        let expected = format!("persisted {persisted} ≤ last {last_idx}");
+        let found = format!("last {last_idx} < persisted {persisted}");
+        return Err(at.broken(Property::OrderOfIndexes, expected, found).into());
+    }
+
+    Ok(())
+}
+
+/// C1: what a message claims is synced on its sender (Raft 7.3).
 fn counted_only_synced(at: &At, view: &View) -> Result<(), Box<Violation>> {
     let status = &view.status;
     let durable = &view.durable;

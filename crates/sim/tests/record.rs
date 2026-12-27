@@ -15,7 +15,8 @@ use crabraft_sim::view::View;
 use crabraft_storage::replay;
 
 use Property::{
-    C1, C4, ElectedByAMajority, ElectionSafety, LogMatching, OneVotePerTerm, StoredState,
+    C1, C4, CommitOrder, ElectedByAMajority, ElectionSafety, LeaderAppendOnly, LeaderCompleteness,
+    LogMatching, OneVotePerTerm, OrderOfIndexes, StoredState,
 };
 
 /// A follower whose term and vote are synced.
@@ -102,12 +103,33 @@ fn a_second_leader_of_a_term_breaks_election_safety() {
 fn the_row_feed_runs_its_checks_in_order() {
     let mut checker = three();
     elect(&mut checker, 1, 3);
-    assert_eq!(checker.fed(leader(1, 3), 9), Ok(vec![ElectionSafety, C4]));
+    assert_eq!(
+        checker.fed(leader(1, 3), 9),
+        Ok(vec![
+            ElectionSafety,
+            LeaderAppendOnly,
+            LogMatching,
+            LeaderCompleteness,
+            CommitOrder,
+            C4
+        ])
+    );
     // A node that becomes leader in this step.
     elect(&mut checker, 2, 4);
     checker.fed(follower(2, 4, Some(2)), 10).unwrap();
     let ran = checker.fed(leader(2, 4), 11);
-    assert_eq!(ran, Ok(vec![ElectionSafety, ElectedByAMajority, C4]));
+    assert_eq!(
+        ran,
+        Ok(vec![
+            ElectionSafety,
+            ElectedByAMajority,
+            LeaderAppendOnly,
+            LogMatching,
+            LeaderCompleteness,
+            CommitOrder,
+            C4
+        ])
+    );
 }
 
 #[test]
@@ -135,7 +157,17 @@ fn the_row_advance_runs_its_checks_in_order() {
     let ran = checker.advanced(leader(1, 3), 4);
     assert_eq!(
         ran,
-        Ok(vec![StoredState, ElectionSafety, ElectedByAMajority, C4])
+        Ok(vec![
+            StoredState,
+            ElectionSafety,
+            ElectedByAMajority,
+            LeaderAppendOnly,
+            LogMatching,
+            LeaderCompleteness,
+            CommitOrder,
+            C4,
+            OrderOfIndexes,
+        ])
     );
 }
 
@@ -144,7 +176,16 @@ fn the_row_start_runs_its_checks_in_order() {
     let ran = three().started(follower(1, 3, None), 1);
     assert_eq!(
         ran,
-        Ok(vec![OneVotePerTerm, ElectionSafety, C4, StoredState])
+        Ok(vec![
+            OneVotePerTerm,
+            ElectionSafety,
+            LeaderAppendOnly,
+            LogMatching,
+            LeaderCompleteness,
+            CommitOrder,
+            C4,
+            StoredState,
+        ])
     );
 }
 
@@ -373,21 +414,26 @@ fn a_leader_that_steps_down_before_the_end_is_found() {
 }
 
 #[test]
-fn the_end_check_finds_what_no_step_showed() {
+fn the_end_check_still_catches_what_no_step_showed() {
     let mut checker = three();
     elect(&mut checker, 1, 3);
-    checker
-        .fed(with_log(follower(2, 3, Some(1)), &[(1, 3)]), 9)
-        .unwrap();
     assert_eq!(
         checker.at_end(10),
-        Ok(vec![ElectionSafety, OneVotePerTerm, LogMatching])
+        Ok(vec![
+            ElectionSafety,
+            OneVotePerTerm,
+            LogMatching,
+            LeaderAppendOnly,
+            LeaderCompleteness,
+            OrderOfIndexes,
+            CommitOrder,
+        ])
     );
-    let mut other = with_log(follower(3, 3, Some(1)), &[(1, 3)]);
-    other.entries[0].payload = Payload::Command(vec![1]);
-    // No step compares logs yet.
-    checker.fed(other, 11).unwrap();
-    assert_eq!(broken(checker.at_end(12)), LogMatching);
+    // Node 2 stores a vote for itself in term 4, then feeds a view where it voted for node 1.
+    // Feed does not check OneVotePerTerm, so no step sees it. The end check does.
+    checker.stored(follower(2, 4, Some(2)), 11).unwrap();
+    checker.fed(follower(2, 4, Some(1)), 12).unwrap();
+    assert_eq!(broken(checker.at_end(13)), OneVotePerTerm);
 }
 
 const NODES: [NodeId; 3] = [NodeId(1), NodeId(2), NodeId(3)];
@@ -442,6 +488,10 @@ fn a_restarted_voter_is_checked_and_passes() {
     let start_row = [
         Property::OneVotePerTerm,
         Property::ElectionSafety,
+        Property::LeaderAppendOnly,
+        Property::LogMatching,
+        Property::LeaderCompleteness,
+        Property::CommitOrder,
         Property::C4,
         Property::StoredState,
     ];
@@ -530,6 +580,10 @@ fn a_run_ends_with_the_full_check() {
         Property::ElectionSafety,
         Property::OneVotePerTerm,
         Property::LogMatching,
+        Property::LeaderAppendOnly,
+        Property::LeaderCompleteness,
+        Property::OrderOfIndexes,
+        Property::CommitOrder,
     ];
     assert_eq!(sim.checked_at_end(), all);
 }
