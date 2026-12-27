@@ -590,3 +590,49 @@ fn a_report_lists_the_entries_that_had_begun() {
     let listed: Vec<&String> = lines.iter().filter(|l| l.starts_with("  Entry")).collect();
     assert_eq!(listed.len(), 1, "{listed:?}");
 }
+
+/// Step 1: The record keeps committed entries after a node that committed them
+/// crashes and loses its log.
+#[test]
+fn committed_entry_survives_a_crash_and_log_loss() {
+    let mut sim = Sim::new(0, Settings::script(3)).unwrap();
+    sim.seed_commands();
+    // Run until a leader is elected and commits at least one entry.
+    sim.run_until(100 * TICK, |sim| {
+        sim.leader()
+            .and_then(|id| sim.status(id))
+            .is_some_and(|status| status.commit > LogIndex(0))
+    })
+    .unwrap();
+    let leader = sim.leader().unwrap();
+    let term = sim.status(leader).unwrap().term;
+    let commit = sim.status(leader).unwrap().commit;
+    assert!(
+        commit > LogIndex(0),
+        "the leader should have committed something"
+    );
+
+    // The record knows which entries are committed.
+    let record_before = sim.record();
+    for idx in 1..=commit.0 {
+        assert!(
+            record_before.committed_entry(LogIndex(idx)).is_some(),
+            "entry {idx} should be committed before the crash"
+        );
+    }
+
+    // Crash the leader so it loses its log.
+    sim.crash(leader, true, 0);
+    // Restart it — recovery reads only what is synced on disk.
+    let _ran = sim.start_again(leader).unwrap();
+
+    // The record still knows the committed entries — they were never removed.
+    let record_after = sim.record();
+    for idx in 1..=commit.0 {
+        assert!(
+            record_after.committed_entry(LogIndex(idx)).is_some(),
+            "entry {idx} should still be committed after the crash"
+        );
+    }
+    assert_eq!(record_after.leader(term), Some(leader));
+}

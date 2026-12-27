@@ -6,7 +6,7 @@ use crabraft_core::{
     AppendOutcome, Body, Entry, LogIndex, Message, NodeId, Restored, Role, SnapshotMeta, Term,
 };
 
-use crate::record::{Origin, Record, Stored};
+use crate::record::{Committed, Origin, Record, Stored};
 use crate::view::View;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -228,6 +228,19 @@ impl Checker {
         Ok(ran)
     }
 
+    /// A candidate's vote for itself counts as soon as it is durable: a cluster of one node
+    /// sends no message.
+    fn record_own_vote(&mut self, view: &View, event: u64) {
+        let id = view.status.id;
+        if view.durable.vote == Some(id) {
+            let origin = Origin { node: id, event };
+            self.record
+                .votes
+                .entry((id, view.durable.term))
+                .or_insert((id, origin));
+        }
+    }
+
     /// Puts a leader and the entries that are new in this log into the record. It compares
     /// with the view before, and never asks the core what changed.
     fn note(&mut self, view: &View, event: u64) {
@@ -236,10 +249,34 @@ impl Checker {
             event,
         };
         if view.status.role == Role::Leader {
+            // Record the leader's origin.
             self.record
                 .leaders
                 .entry(view.status.term)
                 .or_insert(origin);
+            // Record newly committed entries: compare the new view's commit with the previous view's commit.
+            if let Some(before) = self.views.get(&view.status.id) {
+                // The new view may have a higher commit index.
+                if view.status.commit > before.status.commit {
+                    // For each index in the log that is now committed but was not before,
+                    // record the committed entry with the leader's term and origin.
+                    for entry in &view.entries {
+                        let idx = LogIndex(entry.index.0);
+                        // Only record if this index was not committed in the previous view.
+                        if before.status.commit < idx {
+                            // Record the committed entry with the leader's term and origin.
+                            self.record
+                                .committed
+                                .entry(idx)
+                                .or_insert_with(|| Committed {
+                                    entry: entry.clone(),
+                                    by_term: view.status.term,
+                                    origin,
+                                });
+                        }
+                    }
+                }
+            }
         }
         let old = self.views.get(&view.status.id);
         let mut previous_term = view.snapshot.term;
@@ -258,19 +295,6 @@ impl Checker {
                     });
             }
             previous_term = entry.term;
-        }
-    }
-
-    /// A candidate's vote for itself counts as soon as it is durable: a cluster of one node
-    /// sends no message.
-    fn record_own_vote(&mut self, view: &View, event: u64) {
-        let id = view.status.id;
-        if view.durable.vote == Some(id) {
-            let origin = Origin { node: id, event };
-            self.record
-                .votes
-                .entry((id, view.durable.term))
-                .or_insert((id, origin));
         }
     }
 
