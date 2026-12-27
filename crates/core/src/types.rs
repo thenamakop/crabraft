@@ -51,6 +51,17 @@ pub struct Entry {
     pub payload: Payload,
 }
 
+impl Entry {
+    #[must_use]
+    pub fn counted_bytes(&self) -> u64 {
+        let payload_len = match &self.payload {
+            Payload::Noop => 0,
+            Payload::Command(bytes) => bytes.len() as u64,
+        };
+        payload_len.saturating_add(ENTRY_OVERHEAD)
+    }
+}
+
 /// What must be on disk besides the log. The commit index is not part of it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HardState {

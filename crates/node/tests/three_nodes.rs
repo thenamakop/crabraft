@@ -134,7 +134,7 @@ fn log_with_an_entry() -> MemLog {
 }
 
 #[test]
-fn a_leader_stays_although_every_follower_rejects() {
+fn a_leader_stays_and_its_noops_reach_every_follower() {
     // With the switch on, so that a leader without answers would step down.
     let switched = |id, log| {
         let config = Config {
@@ -160,9 +160,23 @@ fn a_leader_stays_although_every_follower_rejects() {
     for node in &nodes {
         assert_eq!(node.status().term, term);
         assert_eq!(node.status().leader, Some(NodeId(1)));
-        assert_eq!(node.status().commit, LogIndex(0));
+        assert_eq!(node.status().commit, LogIndex(2));
     }
-    assert_eq!(nodes[1].log().entries(), []);
+    // 9.1: the broadcasts carry the leader's Noops, so the followers store them
+    // and the commit of index 2 reaches every node.
+    let noops = [
+        Entry {
+            index: LogIndex(1),
+            term: Term(1),
+            payload: Payload::Noop,
+        },
+        Entry {
+            index: LogIndex(2),
+            term: Term(2),
+            payload: Payload::Noop,
+        },
+    ];
+    assert_eq!(nodes[1].log().entries(), noops);
 }
 
 fn heartbeat_to_2(from: u64, term: u64) -> Message {

@@ -33,6 +33,8 @@ pub struct Progress {
     pub confirmed: Round,
     /// Whether it answered since the leader began or last checked for a majority.
     pub active: bool,
+    /// The last index and round of an unanswered batch, if any.
+    pub pending: Option<(LogIndex, Round)>,
 }
 
 /// A read-only view for traces and checks.
@@ -100,7 +102,7 @@ pub struct Node {
     pub(crate) peers: BTreeMap<NodeId, Progress>,
     pub(crate) round: Round,
     beat: u64,
-    broadcast_due: bool,
+    pub(crate) broadcast_due: bool,
     /// Messages for the next `Ready`.
     outbox: Vec<Message>,
     outstanding: Option<Outstanding>,
@@ -213,8 +215,12 @@ impl Node {
     /// `ReadyOutstanding` if the last one isn't finished, or `Stopped`.
     pub fn ready(&mut self) -> Result<Option<Ready>, Error> {
         self.accepts_input()?;
-        if self.broadcast_due {
-            self.broadcast()?;
+        if self.role == Role::Leader {
+            if self.broadcast_due {
+                self.broadcast()?;
+            } else {
+                self.send_append_entries(false);
+            }
         }
         let hard_state = (self.hard != self.saved).then_some(self.hard);
         let entries = self.log.after(self.persisted).to_vec();
@@ -428,28 +434,94 @@ impl Node {
         self.round = Round(round);
         self.beat = 0;
         self.broadcast_due = false;
-        let snapshot = self.log.snapshot().index;
-        let starts: Vec<(NodeId, LogIndex)> = self
-            .peers
-            .iter()
-            .map(|(&peer, progress)| {
-                let before = LogIndex(progress.next.0.saturating_sub(1));
-                (peer, before.max(snapshot))
-            })
-            .collect();
-        for (peer, prev_index) in starts {
-            // The log has no gaps, so every index from the snapshot to its end has a term.
+        self.send_append_entries(true);
+        Ok(())
+    }
+
+    /// Send `AppendEntries` to each peer, following the sending rules of section 9.1.
+    ///
+    /// With `is_broadcast`, a due round reaches every peer: at the snapshot position if
+    /// `next` is at or below the leader's snapshot index, else starting at `next`. It
+    /// carries entries only when the peer has no unanswered batch. Without a broadcast,
+    /// only a peer that lacks entries and has no unanswered batch gets one, so each peer
+    /// has at most one unanswered batch. A batch counts as answered when the peer's
+    /// `matched` reaches its last index or when the peer answers a later round; a lost
+    /// batch is therefore re-sent by the next broadcast.
+    ///
+    /// Messages are collected first and sent afterwards, because `send` takes `&mut self`.
+    fn send_append_entries(&mut self, is_broadcast: bool) {
+        let snapshot = self.log.snapshot();
+        let last = self.log.last_index();
+        let mut messages = Vec::new();
+
+        for (peer, progress) in &mut self.peers {
+            let next = progress.next;
+
+            // next at or below the snapshot index: the leader no longer has the entry
+            // before next, so only broadcasts reach this peer, at the snapshot position.
+            if next <= snapshot.index {
+                if !is_broadcast {
+                    continue;
+                }
+                messages.push((
+                    *peer,
+                    Body::AppendEntries {
+                        prev_index: snapshot.index,
+                        prev_term: snapshot.term,
+                        entries: Vec::new(),
+                        commit: self.commit,
+                        round: self.round,
+                    },
+                ));
+                continue;
+            }
+
+            // No broadcast is due: the peer must lack entries and have no unanswered batch.
+            if !is_broadcast && (progress.pending.is_some() || next > last) {
+                continue;
+            }
+
+            let prev_index = LogIndex(next.0.saturating_sub(1));
+            // The log has no gaps, so every index before `next` has a term.
             let prev_term = self.log.term_at(prev_index).unwrap_or_default();
-            let body = Body::AppendEntries {
-                prev_index,
-                prev_term,
-                entries: Vec::new(),
-                commit: self.commit,
-                round: self.round,
-            };
+
+            let mut entries = Vec::new();
+            if progress.pending.is_none() {
+                let max_entries =
+                    usize::try_from(self.config.max_batch_entries).unwrap_or(usize::MAX);
+                let mut bytes = 0u64;
+                for entry in self.log.after(prev_index) {
+                    if entries.len() >= max_entries {
+                        break;
+                    }
+                    let size = entry.counted_bytes();
+                    if bytes.saturating_add(size) > self.config.max_batch_bytes {
+                        break;
+                    }
+                    bytes = bytes.saturating_add(size);
+                    entries.push(entry.clone());
+                }
+            }
+
+            if let Some(last_entry) = entries.last() {
+                progress.pending = Some((last_entry.index, self.round));
+            }
+
+            messages.push((
+                *peer,
+                Body::AppendEntries {
+                    prev_index,
+                    prev_term,
+                    entries,
+                    commit: self.commit,
+                    round: self.round,
+                },
+            ));
+        }
+
+        for (peer, body) in messages {
             self.send(peer, body);
         }
-        Ok(())
     }
 
     fn append(&mut self, payload: Payload) -> Result<LogIndex, Error> {
@@ -478,6 +550,7 @@ impl Node {
             matched: LogIndex(0),
             confirmed: Round(0),
             active: false,
+            pending: None,
         };
         let peers = self
             .config

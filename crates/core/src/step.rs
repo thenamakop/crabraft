@@ -506,6 +506,7 @@ impl Node {
         };
         peer.active = true;
         peer.confirmed = peer.confirmed.max(round);
+        let pending_before = peer.pending;
         match outcome {
             AppendOutcome::Accepted { match_index, .. } => {
                 peer.matched = peer.matched.max(match_index);
@@ -524,8 +525,22 @@ impl Node {
                 };
                 let floor = LogIndex(peer.matched.0.saturating_add(1));
                 peer.next = peer.next.min(target).max(floor);
+                // Raft design 9.3: the pending batch is cleared by a rejection.
+                peer.pending = None;
+                // 9.1: a drop to the snapshot position waits for the next broadcast,
+                // which asks the caller for a snapshot transfer (6.4).
+                if peer.next <= self.log.snapshot().index {
+                    self.broadcast_due = true;
+                }
             }
             AppendOutcome::StaleTerm => {}
+        }
+        // Raft design 9.1: a batch counts as answered when the peer has matched
+        // its last entry, or when the peer answers a later round than the batch.
+        if let Some((last_index, batch_round)) = pending_before
+            && (peer.matched >= last_index || round > batch_round)
+        {
+            peer.pending = None;
         }
         self.commit_what_a_majority_stores();
         Stepped::Done

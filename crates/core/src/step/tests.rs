@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 
 use super::*;
 use crate::node::tests::{config, finish, node, tick_until_candidate};
-use crate::types::{NodeId, Restored, SnapshotMeta};
+use crate::types::{ENTRY_OVERHEAD, NodeId, Restored, SnapshotMeta};
 use crate::{Config, Progress};
 
 fn entry(index: u64, term: u64) -> Entry {
@@ -409,6 +409,7 @@ fn an_accepted_answer_raises_match_and_next_and_moves_the_commit() {
         matched: LogIndex(0),
         confirmed: Round(0),
         active: false,
+        pending: Some((LogIndex(1), Round(1))),
     };
     assert_eq!(peer(&node, 2), before);
     node.step(msg(2, 1, accepted(1, 1))).unwrap();
@@ -417,6 +418,7 @@ fn an_accepted_answer_raises_match_and_next_and_moves_the_commit() {
         matched: LogIndex(1),
         confirmed: Round(1),
         active: true,
+        pending: None,
     };
     assert_eq!(peer(&node, 2), after);
     // Its own persisted entry and this one are a majority, from the current term.
@@ -432,6 +434,7 @@ fn a_rejection_marks_the_peer_active_and_confirmed() {
         matched: LogIndex(0),
         confirmed: Round(1),
         active: true,
+        pending: None,
     };
     assert_eq!(peer(&node, 3), noted);
     assert_eq!(node.status().commit, LogIndex(0));
@@ -500,6 +503,7 @@ fn the_example_of_9_3_takes_three_messages() {
             matched: LogIndex(3),
             confirmed: Round(1),
             active: true,
+            pending: None,
         }
     );
     // Entry 3 is from term 1, not from this term, so nothing commits.
@@ -725,6 +729,15 @@ fn command(len: u64) -> Entry {
     let command = vec![0; usize::try_from(len).unwrap()];
     Entry {
         payload: Payload::Command(command),
+        ..entry(1, 1)
+    }
+}
+
+/// A proposed command entry: `Command(vec![value])` at the given index and term.
+fn cmd(index: u64, value: u8) -> Entry {
+    Entry {
+        index: LogIndex(index),
+        payload: Payload::Command(vec![value]),
         ..entry(1, 1)
     }
 }
@@ -1061,21 +1074,51 @@ fn a_broadcast_is_a_heartbeat_to_every_peer_every_heartbeat_ticks() {
     tick_until_candidate(&mut node);
     finish(&mut node);
     node.step(msg(2, 1, granted())).unwrap();
-    let round = |round| {
-        let to = |peer| Message {
-            from: NodeId(1),
-            to: NodeId(peer),
-            term: Term(1),
-            body: append(0, 0, vec![], 0, round),
-        };
-        vec![to(2), to(3)]
+    finish(&mut node);
+    // The first round carries the no-op to both peers, so answer it and clear `pending`.
+    node.step(msg(2, 1, accepted(1, 1))).unwrap();
+    node.step(msg(3, 1, accepted(1, 1))).unwrap();
+    let to = |peer: u64, body: Body| Message {
+        from: NodeId(1),
+        to: NodeId(peer),
+        term: Term(1),
+        body,
     };
     node.propose(vec![1]).unwrap();
-    assert_eq!(sent(&mut node), round(1));
-    for expected in [vec![], vec![], round(2), vec![], vec![], round(3)] {
-        node.tick().unwrap();
-        assert_eq!(sent(&mut node), expected);
-    }
+    // The answer opened room: the next Ready sends a fresh round-1 batch to both peers.
+    assert_eq!(
+        sent(&mut node),
+        vec![
+            to(2, append(1, 1, vec![cmd(2, 1)], 1, 1)),
+            to(3, append(1, 1, vec![cmd(2, 1)], 1, 1))
+        ]
+    );
+    // No batch is unanswered now, and nothing is due until the ticks.
+    node.tick().unwrap();
+    assert_eq!(sent(&mut node), vec![]);
+    node.tick().unwrap();
+    assert_eq!(sent(&mut node), vec![]);
+    // Three ticks: the broadcast carries no entries because the batch already went out.
+    node.tick().unwrap();
+    assert_eq!(
+        sent(&mut node),
+        vec![
+            to(2, append(1, 1, vec![], 1, 2)),
+            to(3, append(1, 1, vec![], 1, 2))
+        ]
+    );
+    node.tick().unwrap();
+    assert_eq!(sent(&mut node), vec![]);
+    node.tick().unwrap();
+    assert_eq!(sent(&mut node), vec![]);
+    node.tick().unwrap();
+    assert_eq!(
+        sent(&mut node),
+        vec![
+            to(2, append(1, 1, vec![], 1, 3)),
+            to(3, append(1, 1, vec![], 1, 3))
+        ]
+    );
 }
 
 #[test]
@@ -1550,6 +1593,198 @@ fn a_leader_with_only_rejections_stays() {
         sent(&mut node);
     }
     assert_eq!(node.status().role, Role::Leader);
+}
+
+#[test]
+fn at_most_one_unanswered_batch_per_peer_and_answer_clears_it() {
+    let mut node = leader();
+    node.propose(vec![10]).unwrap();
+    // The first round already holds an unanswered batch for both peers: no second is sent.
+    let ready1 = node.ready().unwrap().unwrap();
+    assert_eq!(ready1.messages, Vec::new());
+    node.advance().unwrap();
+    assert_eq!(peer(&node, 2).pending, Some((LogIndex(1), Round(1))));
+
+    // Answering the first batch clears it: `next` moves, the commit moves, room opens.
+    node.step(msg(2, 1, accepted(1, 1))).unwrap();
+    assert_eq!(peer(&node, 2).pending, None);
+    assert_eq!(node.status().commit, LogIndex(1));
+
+    // What is proposed in the meantime goes into the next batch, with what went out before.
+    node.propose(vec![20]).unwrap();
+    let ready2 = node.ready().unwrap().unwrap();
+    node.advance().unwrap();
+    // While its first batch is unanswered, peer 3 gets nothing.
+    assert!(ready2.messages.iter().all(|m| m.to != NodeId(3)));
+    assert_eq!(peer(&node, 3).pending, Some((LogIndex(1), Round(1))));
+    let msg2 = ready2
+        .messages
+        .into_iter()
+        .find(|m| m.to == NodeId(2))
+        .unwrap();
+    assert_eq!(
+        msg2.body,
+        Body::AppendEntries {
+            prev_index: LogIndex(1),
+            prev_term: Term(1),
+            entries: vec![cmd(2, 10), cmd(3, 20)],
+            commit: LogIndex(1),
+            round: Round(1),
+        }
+    );
+    assert_eq!(peer(&node, 2).pending, Some((LogIndex(3), Round(1))));
+
+    node.step(msg(2, 1, accepted(3, 1))).unwrap();
+    assert_eq!(peer(&node, 2).pending, None);
+    assert_eq!(node.status().commit, LogIndex(3));
+}
+
+#[test]
+fn batch_answered_by_later_round_re_sends() {
+    let mut node = leader();
+    // The first round already carries entry 1; it is still unanswered.
+    node.propose(vec![10]).unwrap();
+    let _ = sent(&mut node);
+    assert_eq!(peer(&node, 2).pending, Some((LogIndex(1), Round(1))));
+
+    // The heartbeat round comes up: a lost batch needs no timer of its own.
+    node.tick().unwrap();
+    let ready_hb = node.ready().unwrap().unwrap();
+    node.advance().unwrap();
+    let hb = ready_hb
+        .messages
+        .into_iter()
+        .find(|m| m.to == NodeId(2))
+        .unwrap();
+    // A broadcast carries entries only when the peer has no unanswered batch.
+    // `next` is still 1, so the heartbeat looks back to index 0, which no term owns.
+    assert_eq!(hb.body, append(0, 0, vec![], 0, 2));
+
+    // Answering a later round counts as the answer: the batch is cleared.
+    node.step(msg(2, 1, accepted(1, 2))).unwrap();
+    assert_eq!(peer(&node, 2).pending, None);
+    assert_eq!(node.status().commit, LogIndex(1));
+
+    // The lost entry 2 is sent again, at the next chance.
+    let resend = sent(&mut node);
+    let to_2 = resend.iter().find(|m| m.to == NodeId(2)).unwrap();
+    assert_eq!(to_2.body, append(1, 1, vec![cmd(2, 10)], 1, 2));
+}
+
+#[test]
+fn both_batch_limits_are_respected() {
+    let mut cfg = config(3);
+    cfg.max_batch_entries = 2;
+    let mut node = Node::new(cfg, Restored::default(), 1).unwrap();
+    tick_until_candidate(&mut node);
+    finish(&mut node);
+    node.step(msg(2, 1, granted())).unwrap();
+    finish(&mut node);
+
+    // Room opens on peer 2 when its first batch is answered.
+    node.step(msg(2, 1, accepted(1, 1))).unwrap();
+    assert_eq!(peer(&node, 2).pending, None);
+
+    for i in 1..=5 {
+        node.propose(vec![i]).unwrap();
+    }
+    let batch = sent(&mut node)
+        .into_iter()
+        .find(|m| m.to == NodeId(2))
+        .unwrap();
+    // The batch stops at the entry limit: entries 2 and 3, not the 5 proposed.
+    assert_eq!(
+        batch.body,
+        append(
+            1,
+            1,
+            vec![
+                Entry {
+                    index: LogIndex(2),
+                    payload: Payload::Command(vec![1]),
+                    ..entry(1, 1)
+                },
+                Entry {
+                    index: LogIndex(3),
+                    payload: Payload::Command(vec![2]),
+                    ..entry(1, 1)
+                }
+            ],
+            1,
+            1
+        )
+    );
+    assert_eq!(peer(&node, 2).pending, Some((LogIndex(3), Round(1))));
+
+    // The byte limit is the first to bite: a command near the ceiling takes a batch to itself.
+    let mut cfg = config(3);
+    cfg.max_batch_entries = 1024;
+    let big = usize::try_from(cfg.max_batch_bytes).unwrap();
+    let overhead = usize::try_from(ENTRY_OVERHEAD).unwrap();
+    let mut node = Node::new(cfg, Restored::default(), 1).unwrap();
+    tick_until_candidate(&mut node);
+    finish(&mut node);
+    node.step(msg(2, 1, granted())).unwrap();
+    finish(&mut node);
+    node.step(msg(2, 1, accepted(1, 1))).unwrap();
+    node.propose(vec![0; big - overhead]).unwrap();
+    node.propose(vec![10]).unwrap();
+    let batch = sent(&mut node)
+        .into_iter()
+        .find(|m| m.to == NodeId(2))
+        .unwrap();
+    let Body::AppendEntries { entries, .. } = batch.body else {
+        panic!()
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(peer(&node, 2).pending, Some((LogIndex(2), Round(1))));
+}
+
+#[test]
+fn ready_ends_after_finite_calls_when_next_is_at_or_below_snapshot() {
+    let restored = Restored {
+        term: Term(1),
+        snapshot: SnapshotMeta {
+            index: LogIndex(10),
+            term: Term(1),
+        },
+        entries: vec![],
+        ..Restored::default()
+    };
+    let mut node = node(3, restored);
+    tick_until_candidate(&mut node);
+    finish(&mut node);
+    // The restored term is 1, so the election is term 2; the answers must name it.
+    node.step(msg(2, 2, granted())).unwrap();
+    finish(&mut node);
+
+    // Set peer 2 next to 5 (at or below snapshot index 10).
+    node.step(msg(2, 2, rejected(0, 5, 1))).unwrap();
+    assert!(peer(&node, 2).next <= LogIndex(10));
+
+    // First ready after broadcast_due sends heartbeat.
+    let ready1 = node.ready().unwrap();
+    assert!(ready1.is_some());
+    node.advance().unwrap();
+
+    // Subsequent ready returns None because no broadcast is due and next <= snapshot.
+    let ready2 = node.ready().unwrap();
+    assert_eq!(ready2, None);
+}
+
+#[test]
+fn one_node_alone_still_raises_its_round() {
+    let mut node = node(1, Restored::default());
+    tick_until_candidate(&mut node);
+    finish(&mut node);
+    let r1 = node.status().round;
+    node.tick().unwrap();
+    let ready = node.ready().unwrap();
+    // One node alone has no messages but ready could be None or Some depending on work.
+    if ready.is_some() {
+        node.advance().unwrap();
+    }
+    assert_eq!(node.status().round, Round(r1.0 + 1));
 }
 
 #[test]
