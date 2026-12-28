@@ -428,6 +428,7 @@ fn the_end_check_still_catches_what_no_step_showed() {
             LeaderCompleteness,
             OrderOfIndexes,
             CommitOrder,
+            StateMachineSafety,
         ])
     );
     // Node 2 stores a vote for itself in term 4, then feeds a view where it voted for node 1.
@@ -435,6 +436,32 @@ fn the_end_check_still_catches_what_no_step_showed() {
     checker.stored(follower(2, 4, Some(2)), 11).unwrap();
     checker.fed(follower(2, 4, Some(1)), 12).unwrap();
     assert_eq!(broken(checker.at_end(13)), OneVotePerTerm);
+}
+
+/// The end check sees the state of every node: a checksum that drifted on a node no step
+/// compared catches here (Raft 15.2).
+#[test]
+fn the_end_check_catches_a_checksum_no_step_saw() {
+    let mut checker = three();
+    let mut view1 = follower(1, 3, None);
+    view1.entries = vec![entry(1, 3)];
+    view1.durable.entries = vec![entry(1, 3)];
+    view1.checksum = 100;
+    view1.sm_applied = LogIndex(1);
+    view1.status.commit = LogIndex(1);
+    view1.status.persisted = LogIndex(1);
+    checker.apply(view1, 5).unwrap();
+    let mut view2 = follower(2, 3, None);
+    view2.entries = vec![entry(1, 3)];
+    view2.durable.entries = vec![entry(1, 3)];
+    view2.checksum = 200;
+    view2.sm_applied = LogIndex(1);
+    view2.status.commit = LogIndex(1);
+    view2.status.persisted = LogIndex(1);
+    checker.fed(view2, 6).unwrap();
+    let violation = checker.at_end(7).expect_err("the end check sees the drift");
+    assert_eq!(violation.property, Property::StateMachineSafety);
+    assert_eq!(violation.recorded.unwrap().node, NodeId(1));
 }
 
 const NODES: [NodeId; 3] = [NodeId(1), NodeId(2), NodeId(3)];
@@ -585,6 +612,7 @@ fn a_run_ends_with_the_full_check() {
         Property::LeaderCompleteness,
         Property::OrderOfIndexes,
         Property::CommitOrder,
+        Property::StateMachineSafety,
     ];
     assert_eq!(sim.checked_at_end(), all);
 }

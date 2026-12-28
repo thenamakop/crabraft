@@ -318,6 +318,23 @@ impl Checker {
             self.leader_completeness(&at, view)?;
             order_of_indexes(&at, view)?;
             self.commit_order(&at, None, view)?;
+            // All checksums from the whole content: the state at the view's applied index,
+            // recorded by the first node that applied it (Raft 15.2).
+            if let Some(&(checksum, origin)) = self.record.state.get(&view.sm_applied)
+                && checksum != view.checksum
+            {
+                let expected = format!(
+                    "state checksum at index {} = recorded {}",
+                    view.sm_applied.0, checksum
+                );
+                let found = format!(
+                    "state checksum at index {} = {}",
+                    view.sm_applied.0, view.checksum
+                );
+                let mut violation = at.broken(Property::StateMachineSafety, expected, found);
+                violation.recorded = Some(origin);
+                return Err(violation.into());
+            }
         }
         Ok(vec![
             Property::ElectionSafety,
@@ -327,6 +344,7 @@ impl Checker {
             Property::LeaderCompleteness,
             Property::OrderOfIndexes,
             Property::CommitOrder,
+            Property::StateMachineSafety,
         ])
     }
 
