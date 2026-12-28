@@ -897,4 +897,118 @@ fn the_row_apply_checks_c2_deleted() {
     assert_eq!(result.unwrap_err().property, Property::C2);
 }
 
+// Step 4: Row *Start*. The points of Feed also for a recovered log.
+
+/// After a snapshot position, the first entry is compared with the record using the
+/// snapshot's term: one view that breaks `LogMatching`, and one that looks the same and
+/// is correct.
+#[test]
+fn the_first_entry_after_a_snapshot_is_compared_with_its_term() {
+    // Node 1 recovers a log whose first entry is at index 11; the record got it from the
+    // same view, with the snapshot's term 2 as the previous term.
+    let log = |snap_term: u64| {
+        let mut view = follower(1, 3, None);
+        let snapshot = SnapshotMeta {
+            index: LogIndex(10),
+            term: Term(snap_term),
+        };
+        view.snapshot = snapshot;
+        view.durable.snapshot = snapshot;
+        view.entries = vec![entry(11, 3)];
+        view.durable.entries.clone_from(&view.entries);
+        view.status.persisted = LogIndex(11);
+        view
+    };
+    let mut checker = three();
+    checker.fed(log(2), 1).unwrap();
+    // The correct neighbour: the same view, started instead of fed.
+    assert!(checker.started(log(2), 2).is_ok());
+    // The breaking view: the recovery found a different snapshot term.
+    let found = checker.started(log(1), 3);
+    let err = found.unwrap_err();
+    assert_eq!(err.property, LogMatching);
+    assert_eq!(
+        err.recorded.unwrap(),
+        Origin {
+            node: NodeId(1),
+            event: 1,
+        }
+    );
+}
+
+/// Node 1 leads term 3 and commits five entries; node 2 recovers with a snapshot at the
+/// same position and leads term 4. A correct neighbour is the start of that leader: the
+/// committed indexes inside its snapshot count as present.
+fn node_two_leads_term_four(checker: &mut Checker, snap: SnapshotMeta) {
+    elect(checker, 1, 3);
+    let mut fed_view = with_log(leader(1, 3), &[(1, 3), (2, 3), (3, 3), (4, 3), (5, 3)]);
+    fed_view.status.commit = LogIndex(5);
+    checker.fed(fed_view, 5).unwrap();
+
+    let recovered = |view: View| {
+        let mut view = view;
+        view.snapshot = snap;
+        view.durable.snapshot = snap;
+        view.status.applied = LogIndex(5);
+        view.status.commit = LogIndex(5);
+        view
+    };
+    checker.stored(recovered(candidate(2, 4)), 6).unwrap();
+    let first = recovered(follower(1, 4, Some(2)));
+    checker.stored(first, 7).unwrap();
+    checker.before_send(&granted(1, 2, 4), 8).unwrap();
+    checker
+        .stored(recovered(follower(3, 4, Some(2))), 9)
+        .unwrap();
+    checker.before_send(&granted(3, 2, 4), 10).unwrap();
+
+    let mut adv = leader(2, 4);
+    adv.snapshot = snap;
+    adv.durable.snapshot = snap;
+    adv.status.applied = LogIndex(5);
+    adv.status.commit = LogIndex(5);
+    // A correct neighbour: every committed index is inside the snapshot, so it counts.
+    checker.advanced(adv, 11).unwrap();
+}
+
+/// An index inside a leader's snapshot counts as present: the start of the recovered
+/// leader keeps `LeaderCompleteness` passing. One view where the snapshot goes one index
+/// too far breaks it.
+#[test]
+fn committed_indexes_inside_the_snapshot_count_as_present() {
+    let mut checker = three();
+    let snap5 = SnapshotMeta {
+        index: LogIndex(5),
+        term: Term(3),
+    };
+    node_two_leads_term_four(&mut checker, snap5);
+    let mut start5 = leader(2, 4);
+    start5.snapshot = snap5;
+    start5.durable.snapshot = snap5;
+    start5.status.applied = LogIndex(5);
+    start5.status.commit = LogIndex(5);
+    assert!(checker.started(start5, 12).is_ok());
+
+    // The breaking view: a snapshot one index too early leaves index 5 out.
+    let snap4 = SnapshotMeta {
+        index: LogIndex(4),
+        term: Term(3),
+    };
+    let mut start4 = leader(2, 4);
+    start4.snapshot = snap4;
+    start4.durable.snapshot = snap4;
+    start4.status.applied = LogIndex(4);
+    start4.status.commit = LogIndex(4);
+    let found = checker.started(start4, 13);
+    let err = found.unwrap_err();
+    assert_eq!(err.property, LeaderCompleteness);
+    assert_eq!(
+        err.recorded.unwrap(),
+        Origin {
+            node: NodeId(1),
+            event: 5,
+        }
+    );
+}
+
 // One view per check call, so that no call can go unnoticed (Sim 9.2).
