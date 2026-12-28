@@ -23,6 +23,8 @@ pub enum Property {
     StoredState,
     #[error("C1")]
     C1,
+    #[error("C2")]
+    C2,
     #[error("C4")]
     C4,
     #[error("Leader Append-Only")]
@@ -33,6 +35,10 @@ pub enum Property {
     CommitOrder,
     #[error("Order of indexes")]
     OrderOfIndexes,
+    #[error("Apply order")]
+    ApplyOrder,
+    #[error("State Machine Safety")]
+    StateMachineSafety,
 }
 
 /// The row of the table of Sim 9.2, or the end of the run.
@@ -42,6 +48,7 @@ pub enum Row {
     Store,
     Send,
     Advance,
+    Apply,
     Start,
     End,
 }
@@ -176,6 +183,100 @@ impl Checker {
             ran.push(Property::OrderOfIndexes);
         }
         Ok(ran)
+    }
+
+    /// Helper to get the end of the durable log.
+    fn end_of_durable(view: &View) -> String {
+        let durable = &view.durable;
+        let end = durable
+            .entries
+            .last()
+            .map_or((durable.snapshot.index.0, durable.snapshot.term.0), |e| {
+                (e.index.0, e.term.0)
+            });
+        format!("index {} term {}", end.0, end.1)
+    }
+
+    /// The row *Apply*. The view that was kept is the one from before it.
+    ///
+    /// # Errors
+    /// The first broken property.
+    pub fn apply(&mut self, view: View, event: u64) -> Checked {
+        let id = view.status.id;
+        let at = At::new(Row::Apply, id, event);
+        let applied = view.sm_applied;
+        // C2, before the step: the applied entry is synced; an index inside the
+        // snapshot on disk counts as stored (Raft 15.3).
+        let own = entry_at(view.snapshot, &view.entries, applied);
+        let synced = applied <= view.durable.snapshot.index
+            || entry_at(view.durable.snapshot, &view.durable.entries, applied) == own;
+        if !synced {
+            let expected = format!("entry {} on disk", applied.0);
+            let found = format!("end of durable log at {}", Self::end_of_durable(&view));
+            return Err(at.broken(Property::C2, expected, found).into());
+        }
+        // Apply order, before the step: with a before view, applied == before.sm_applied + 1;
+        // without one, first applied == view.snapshot.index + 1 (Raft 15.3).
+        let next = self
+            .views
+            .get(&id)
+            .map_or(view.snapshot.index.0 + 1, |before| before.sm_applied.0 + 1);
+        if applied.0 != next {
+            let expected = format!(
+                "applied index {} == before.sm_applied {} + 1",
+                applied.0,
+                next - 1
+            );
+            let found = format!(
+                "applied index {} != before.sm_applied {} + 1 = {}",
+                applied.0,
+                next - 1,
+                next
+            );
+            return Err(at.broken(Property::ApplyOrder, expected, found).into());
+        }
+        // State Machine Safety, after the step: the entry first (only when the index is
+        // above the memory snapshot — inside it, the checksum covers it, 15.3), then the checksum.
+        if applied.0 > view.snapshot.index.0
+            && let Some(committed) = self.record.committed.get(&applied)
+            && own != Some(&committed.entry)
+        {
+            let expected = format!(
+                "state entry at index {} = committed entry {:?}",
+                applied.0, committed.entry
+            );
+            let found = format!("state entry at index {} = {:?}", applied.0, own);
+            let mut violation = at.broken(Property::StateMachineSafety, expected, found);
+            violation.recorded = Some(committed.origin);
+            return Err(violation.into());
+        }
+        // Record state machine state: insert or verify checksum matches. A checksum that
+        // differs from the recorded one breaks State Machine Safety, with the origin of
+        // whoever recorded it (Raft 15.2).
+        match self.record.state.get(&applied) {
+            Some(&(checksum, origin)) if checksum != view.checksum => {
+                let expected = format!(
+                    "state checksum at index {} = recorded {}",
+                    applied.0, checksum
+                );
+                let found = format!("state checksum at index {} = {}", applied.0, view.checksum);
+                let mut violation = at.broken(Property::StateMachineSafety, expected, found);
+                violation.recorded = Some(origin);
+                return Err(violation.into());
+            }
+            Some(_) => {}
+            None => {
+                self.record
+                    .state
+                    .insert(applied, (view.checksum, at.origin()));
+            }
+        }
+        self.observed(view);
+        Ok(vec![
+            Property::C2,
+            Property::ApplyOrder,
+            Property::StateMachineSafety,
+        ])
     }
 
     /// The row *Start*.

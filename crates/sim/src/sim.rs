@@ -1004,6 +1004,7 @@ impl Sim {
                 Step::Feed(_) => self.checker.fed(view, number),
                 Step::Store => self.checker.stored(view, number),
                 Step::Advance => self.checker.advanced(view, number),
+                Step::Apply => self.checker.apply(view, number),
                 _ => {
                     self.checker.observed(view);
                     Ok(Vec::new())

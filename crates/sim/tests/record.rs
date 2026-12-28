@@ -15,8 +15,9 @@ use crabraft_sim::view::View;
 use crabraft_storage::replay;
 
 use Property::{
-    C1, C4, CommitOrder, ElectedByAMajority, ElectionSafety, LeaderAppendOnly, LeaderCompleteness,
-    LogMatching, OneVotePerTerm, OrderOfIndexes, StoredState,
+    ApplyOrder, C1, C2, C4, CommitOrder, ElectedByAMajority, ElectionSafety, LeaderAppendOnly,
+    LeaderCompleteness, LogMatching, OneVotePerTerm, OrderOfIndexes, StateMachineSafety,
+    StoredState,
 };
 
 /// A follower whose term and vote are synced.
@@ -690,3 +691,210 @@ fn committed_entry_survives_a_crash_and_log_loss() {
     }
     assert_eq!(record_after.leader(term), Some(leader));
 }
+
+// Step 3: Row *Apply*. C2 and Apply order before the step, State Machine Safety after it.
+#[test]
+fn the_row_apply_runs_its_checks_in_order() {
+    // Correct neighbour: a first apply at index 1 runs all three checks and returns them in order.
+    let mut checker = three();
+    let snapshot = SnapshotMeta {
+        index: LogIndex(0),
+        term: Term(1),
+    };
+    let mut view = follower(1, 3, None);
+    view.snapshot = snapshot;
+    view.entries = vec![entry(1, 3)];
+    view.durable.snapshot = snapshot;
+    view.durable.entries = vec![entry(1, 3)];
+    view.checksum = 7;
+    view.sm_applied = LogIndex(1);
+    // applied index is read from sm_applied. Apply at index 1 with sm_applied=1 →
+    // C2 (synced, entry inside durable), ApplyOrder (1 == snapshot.index+1=1),
+    // StateMachineSafety (no committed entry above snapshot index).
+    let result = checker.apply(view.clone(), 1);
+    assert_eq!(result, Ok(vec![C2, ApplyOrder, StateMachineSafety]));
+
+    // Chaining: a second apply at index 2 follows the before view (sm_applied=1).
+    // Apply order: 2 == 1+1. C2 and StateMachineSafety also pass.
+    let mut view2 = follower(1, 3, None);
+    view2.snapshot = snapshot;
+    view2.entries = vec![entry(1, 3), entry(2, 3)];
+    view2.durable.snapshot = snapshot;
+    view2.durable.entries = vec![entry(1, 3), entry(2, 3)];
+    view2.checksum = 11;
+    view2.sm_applied = LogIndex(2);
+    let result2 = checker.apply(view2.clone(), 2);
+    assert!(
+        result2.is_ok(),
+        "chained apply at index 2 should pass: {:?}",
+        result2.err()
+    );
+}
+
+/// An entry that is applied without a sync breaks C2.
+///
+/// Breaking view: applied entry index exists in memory (view.entries) but NOT on disk
+/// (not in durable snapshot or entries).
+#[test]
+fn an_entry_that_is_applied_without_a_sync_breaks_c2() {
+    let mut checker = three();
+    let snapshot = SnapshotMeta {
+        index: LogIndex(0),
+        term: Term(1),
+    };
+    let mut view = follower(1, 3, None);
+    view.snapshot = snapshot;
+    view.entries = vec![entry(1, 3)];
+    view.durable.snapshot = snapshot;
+    view.durable.entries = vec![]; // No entry on disk
+    view.sm_applied = LogIndex(1);
+    let result = checker.apply(view.clone(), 1);
+    assert_eq!(result.unwrap_err().property, Property::C2);
+}
+
+/// An apply that skips an index breaks Apply order.
+///
+/// Breaking view: apply at index 3 when the previous view (observed) had `sm_applied` = 0,
+/// so `expected` = 1, but `applied` = 3. C2 passes (all synced) but `ApplyOrder` fails.
+#[test]
+fn an_apply_that_skips_an_index_breaks_apply_order() {
+    let mut checker = three();
+    let snapshot = SnapshotMeta {
+        index: LogIndex(0),
+        term: Term(1),
+    };
+    // before view with sm_applied=0
+    let mut before = follower(1, 3, None);
+    before.snapshot = snapshot;
+    before.entries = vec![entry(1, 3)];
+    before.durable.snapshot = snapshot;
+    before.durable.entries = vec![entry(1, 3)];
+    checker.observed(before);
+    // applying at index 3 with log synced up to 3
+    let mut view = follower(1, 3, None);
+    view.snapshot = snapshot;
+    view.entries = vec![entry(1, 3), entry(2, 3), entry(3, 3)];
+    view.durable.entries = vec![entry(1, 3), entry(2, 3), entry(3, 3)];
+    view.durable.snapshot = snapshot;
+    view.sm_applied = LogIndex(3);
+    let result = checker.apply(view.clone(), 3);
+    assert_eq!(result.unwrap_err().property, Property::ApplyOrder);
+}
+
+/// State Machine Safety entry check: a committed entry at the applied index must match
+/// the view's entry.
+#[test]
+fn the_row_apply_checks_state_machine_safety_entry() {
+    let mut checker = three();
+    elect(&mut checker, 1, 3);
+    // The leader's commit moves to 1: the committed entry goes into the record.
+    let snapshot = SnapshotMeta {
+        index: LogIndex(0),
+        term: Term(1),
+    };
+    let mut fed_view = leader(1, 3);
+    fed_view.snapshot = snapshot;
+    fed_view.entries = vec![entry(1, 3)];
+    fed_view.durable.snapshot = snapshot;
+    fed_view.durable.entries = vec![entry(1, 3)];
+    fed_view.status.commit = LogIndex(1);
+    fed_view.status.persisted = LogIndex(1);
+    checker
+        .fed(fed_view, 5)
+        .expect("the leader's view of commit 1 passes");
+    // Node 2 applies index 1 with entry(1,4), which differs from the committed entry(1,3).
+    let mut apply_view = follower(2, 3, None);
+    apply_view.snapshot = snapshot;
+    apply_view.entries = vec![entry(1, 4)];
+    apply_view.durable.snapshot = snapshot;
+    apply_view.durable.entries = vec![entry(1, 4)];
+    apply_view.sm_applied = LogIndex(1);
+    let violation = checker
+        .apply(apply_view.clone(), 1)
+        .expect_err("entry mismatch");
+    assert_eq!(violation.property, Property::StateMachineSafety);
+    assert_eq!(violation.recorded.unwrap().node, NodeId(1));
+    assert_eq!(violation.recorded.unwrap().event, 5);
+}
+
+/// State Machine Safety checksum check: state machine checksum at applied index must match.
+#[test]
+fn the_row_apply_checks_state_machine_safety_checksum() {
+    let mut checker = three();
+    let snapshot = SnapshotMeta {
+        index: LogIndex(0),
+        term: Term(1),
+    };
+    // First node applies index 1 with checksum 100 → records state[1] = (100, origin).
+    let mut view1 = follower(1, 3, None);
+    view1.snapshot = snapshot;
+    view1.entries = vec![entry(1, 3)];
+    view1.durable.snapshot = snapshot;
+    view1.durable.entries = vec![entry(1, 3)];
+    view1.checksum = 100;
+    view1.sm_applied = LogIndex(1);
+    let _ = checker.apply(view1.clone(), 1);
+    // Second node applies the same index 1 with a different checksum 200 → breaks StateMachineSafety.
+    let mut view2 = follower(2, 3, None);
+    view2.snapshot = snapshot;
+    view2.entries = vec![entry(1, 3)];
+    view2.durable.entries = vec![entry(1, 3)];
+    view2.durable.snapshot = snapshot;
+    view2.checksum = 200;
+    view2.sm_applied = LogIndex(1);
+    let result = checker.apply(view2.clone(), 1);
+    let violation = result.unwrap_err();
+    assert_eq!(violation.property, Property::StateMachineSafety);
+    assert_eq!(violation.recorded.unwrap().node, NodeId(1));
+}
+
+/// An index inside the snapshot on disk counts as stored: C2 passes via the applied <= snapshot.index branch.
+#[test]
+fn an_index_inside_the_snapshot_on_disk_counts_as_stored() {
+    let mut checker = three();
+    let snapshot = SnapshotMeta {
+        index: LogIndex(5),
+        term: Term(2),
+    };
+    let mut view = follower(1, 3, None);
+    view.snapshot = snapshot;
+    view.entries = vec![entry(3, 2)]; // index 3 ≤ snapshot.index 5
+    view.durable.snapshot = snapshot;
+    view.durable.entries = vec![]; // no entries on disk
+    view.sm_applied = LogIndex(3);
+    let mut before = follower(1, 3, None);
+    before.snapshot = view.snapshot;
+    before.durable.snapshot = view.durable.snapshot;
+    before.sm_applied = LogIndex(2);
+    checker.observed(before);
+    let result = checker.apply(view.clone(), 3);
+    assert!(
+        result.is_ok(),
+        "C2 should pass when applied index is inside the snapshot on disk"
+    );
+}
+
+/// Deleted-call mutant: C2 check removed from apply → the C2 breaking test must fail (no C2 property).
+/// This documents step 6's deleted-call mutant behaviour: the C2 check must be present for
+/// `an_entry_that_is_applied_without_a_sync_breaks_c2` to catch the violation.
+#[test]
+fn the_row_apply_checks_c2_deleted() {
+    // This test documents the mutant scenario: it asserts the setup is sound (C2 present catches it).
+    // The real mutant campaign in step 6 removes the C2 call from apply() in a throwaway clone
+    // and confirms an_entry_that_is_applied_without_a_sync_breaks_c2 then fails.
+    let mut checker = three();
+    let snapshot = SnapshotMeta {
+        index: LogIndex(0),
+        term: Term(1),
+    };
+    let mut view = follower(1, 3, None);
+    view.snapshot = snapshot;
+    view.entries = vec![entry(1, 3)];
+    view.durable.snapshot = snapshot;
+    view.durable.entries = vec![];
+    view.sm_applied = LogIndex(1);
+    let result = checker.apply(view.clone(), 1);
+    assert_eq!(result.unwrap_err().property, Property::C2);
+}
+
+// One view per check call, so that no call can go unnoticed (Sim 9.2).
