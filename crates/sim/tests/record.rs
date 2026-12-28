@@ -720,6 +720,35 @@ fn committed_entry_survives_a_crash_and_log_loss() {
     assert_eq!(record_after.leader(term), Some(leader));
 }
 
+/// The record only grows: a later leader that shows the same index committed does not
+/// overwrite the entry, the committing term and the origin of the first committer.
+#[test]
+fn the_record_keeps_the_first_committed_entry() {
+    let mut checker = three();
+    elect(&mut checker, 1, 3);
+    let mut v1 = with_log(leader(1, 3), &[(1, 3)]);
+    v1.status.commit = LogIndex(1);
+    checker.fed(v1, 5).unwrap();
+
+    // Node 2, which has entry 1, takes over in term 4 and shows index 1 committed.
+    checker
+        .stored(with_log(candidate(2, 4), &[(1, 3)]), 6)
+        .unwrap();
+    checker.stored(follower(1, 4, Some(2)), 7).unwrap();
+    checker.before_send(&granted(1, 2, 4), 8).unwrap();
+    checker.stored(follower(3, 4, Some(2)), 9).unwrap();
+    checker.before_send(&granted(3, 2, 4), 10).unwrap();
+    let mut adv = with_log(leader(2, 4), &[(1, 3)]);
+    adv.status.commit = LogIndex(1);
+    checker.advanced(adv, 11).unwrap();
+
+    // The record still holds what node 1 committed at event 5.
+    let committed = checker.record().committed_entry(LogIndex(1)).unwrap();
+    assert_eq!(committed.entry, entry(1, 3));
+    assert_eq!(committed.by_term, Term(3));
+    assert_eq!(committed.origin.node, NodeId(1));
+}
+
 // Step 3: Row *Apply*. C2 and Apply order before the step, State Machine Safety after it.
 #[test]
 fn the_row_apply_runs_its_checks_in_order() {
