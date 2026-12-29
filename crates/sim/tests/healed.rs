@@ -176,6 +176,56 @@ fn the_healed_period_drops_a_crash_that_still_waits() {
     assert_eq!(ends, [41 * TICK]);
 }
 
+/// The first leader is cut off at tick 40, and the run has its commands.
+fn with_a_leader_cut_off() -> Sim {
+    let mut settings = Settings::script(3);
+    settings.heartbeat_ticks = 2;
+    settings.election_ticks = 10;
+    settings.max_batch_entries = 2;
+    settings.faulty_ticks = 100;
+    let cut = Fault::Partition {
+        shape: Shape::Alone,
+        flag: false,
+        order: [1, 2, 3].map(NodeId).to_vec(),
+        target: Target::Leader,
+        duration: 10_000 * TICK,
+    };
+    let mut sim = Sim::with_schedule(SEED, settings, vec![entry(0, 40, cut)]).unwrap();
+    sim.seed_commands();
+    sim
+}
+
+/// Sim 8.3, every part of *L* for one run.
+#[test]
+fn the_limit_of_a_run_by_hand() {
+    // A twin run shows the logs as the healed period finds them.
+    let mut twin = with_a_leader_cut_off();
+    twin.run_until(100 * TICK, |_| false).unwrap();
+    let logs: Vec<(Vec<u64>, u64, u64)> = [1, 2, 3]
+        .map(|node| {
+            let view = twin.view(NodeId(node)).unwrap();
+            let mut terms: Vec<u64> = view.entries.iter().map(|e| e.term.0).collect();
+            terms.dedup();
+            let last = view.entries.last().map_or(0, |e| e.index.0);
+            (terms, last, view.sm_applied.0)
+        })
+        .to_vec();
+    // Node 2 is the leader that was cut off.
+    let found = [(vec![1, 2], 16, 16), (vec![1], 9, 6), (vec![1, 2], 17, 16)];
+    assert_eq!(logs, found);
+
+    let mut run = with_a_leader_cut_off();
+    assert_eq!(run.limit(), None, "not before the healed period");
+    run.play().unwrap();
+    // 20E, n times W, 2 times (heartbeat_ticks + R), and R times (t + b + 3).
+    let r = 3; // 2D + 2S = 1.5 ticks, rounded up, plus 1.
+    let t = 2; // The terms 1 and 2.
+    let b = 6; // From index 6, the lowest applied, to 17 in batches of 2, rounded up.
+    let ticks = 20 * 10 + 3 * 8 + 2 * (2 + r) + r * (t + b + 3);
+    assert_eq!(ticks, 267);
+    assert_eq!(run.limit(), Some(ticks * TICK));
+}
+
 /// The node of the first store of a calm run, and its time.
 fn first_store() -> (NodeId, u64) {
     let mut calm = sim(200, Vec::new());

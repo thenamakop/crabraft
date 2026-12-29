@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crabraft_core::{
-    Config, ENTRY_OVERHEAD, MAX_COMMAND_BYTES, Message, NodeId, Reason, Role, Status,
+    Config, ENTRY_OVERHEAD, MAX_COMMAND_BYTES, Message, NodeId, Reason, Role, Status, Term,
 };
 use crabraft_node::{Answer, Ended, Exit, Fed, Input, Node, RequestId, Step, create};
 use crabraft_storage::{Crashed, MemLog, Operation, Planned, Process};
@@ -169,6 +169,8 @@ pub struct Sim {
     pub max_trace_events: u64,
     /// The units of the healed period within which the demand of the phase must be met.
     pub healed_limit: u64,
+    /// *L*, from the beginning of the healed period on.
+    limit: Option<u64>,
     seed: u64,
     settings: Settings,
     now: u64,
@@ -254,6 +256,7 @@ impl Sim {
             max_events: MAX_EVENTS,
             max_trace_events: MAX_TRACE_EVENTS,
             healed_limit: 20 * settings.election_ticks * TICK,
+            limit: None,
             seed,
             now: 0,
             handled: 0,
@@ -403,6 +406,12 @@ impl Sim {
         }
     }
 
+    /// *L* of this run in units (Sim 8.3). `None` before the healed period.
+    #[must_use]
+    pub fn limit(&self) -> Option<u64> {
+        self.limit
+    }
+
     /// The checks that ran at the end of the run.
     #[must_use]
     pub fn checked_at_end(&self) -> &[Property] {
@@ -430,6 +439,7 @@ impl Sim {
         self.run_until(healed, |_| false)?;
         self.now = healed;
         self.begin_healed()?;
+        self.limit = Some(self.progress_limit());
         let limit = self.healed_limit;
         // Only moments after the beginning count, so a limit of 0 always fails.
         let stable = |sim: &Self| sim.now > healed && sim.common_leader();
@@ -439,6 +449,26 @@ impl Sim {
         self.write(trace::Event::Part { part: Part::End });
         self.check_all()?;
         Ok(Outcome { leader_elected })
+    }
+
+    /// *L* of Sim 8.3 in units, from the logs as they are now. *X*, the time of a snapshot
+    /// transfer, is 0 before Phase 8.
+    fn progress_limit(&self) -> u64 {
+        let settings = &self.settings;
+        // *R*: one round trip with its two syncs.
+        let round_trip = (2 * settings.calm_delay + 2 * settings.sync_time).div_ceil(TICK) + 1;
+        let nodes = || self.nodes.values().filter_map(|slot| slot.node.as_deref());
+        let entries = nodes().flat_map(|node| node.log().entries());
+        let terms: BTreeSet<Term> = entries.map(|entry| entry.term).collect();
+        let last = nodes().map(|node| node.log().last_index().0).max();
+        let applied = nodes().map(|node| node.state().applied().0).min();
+        let behind = last.unwrap_or(0).saturating_sub(applied.unwrap_or(0));
+        let batches = behind.div_ceil(settings.max_batch_entries);
+        let ticks = 20 * settings.election_ticks
+            + settings.nodes * settings.client_wait_ticks
+            + 2 * (settings.heartbeat_ticks + round_trip)
+            + round_trip * (terms.len() as u64 + batches + 3);
+        ticks * TICK
     }
 
     /// One node leads, and all others follow it in the same term.
