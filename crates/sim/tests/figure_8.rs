@@ -9,19 +9,16 @@
 //! continuations of c ("Instead of d"):
 //! - At c, 2:2 is on S1, S2 and S3, a majority, but entry 2 is from term 2 and
 //!   the leader is in term 4: the commit index stays at 1 (R4, the term check).
-//!   Mutant M3 (the term check out of `commit_what_a_majority_stores`) fails
-//!   this assertion.
 //! - e: 3:4 reaches S2 and S3, the commit index becomes 3, which commits 2:2
-//!   without a client waiting for it (R5, the no-op of a new leader). Mutant
-//!   M28 (the no-op out of `become_leader`) fails this script. S5 can't win
-//!   any more: S1, S2 and S3 end with term 4 and refuse it.
+//!   without a client waiting for it. S5 can't win any more: S1, S2 and S3 end
+//!   with term 4 and refuse it.
 //! - d: S1 crashes; S5 wins term 5 with S2, S3 and S4, and its 2:3 replaces
 //!   2:2 (its own no-op 3:5 follows).
 
-use crabraft_core::{Body, HardState, LogIndex, Message, NodeId, Role, Term};
+use crabraft_core::{Body, Entry, HardState, LogIndex, Message, NodeId, Payload, Role, Term};
 use crabraft_sim::Sim;
 use crabraft_sim::settings::{Settings, TICK};
-use crabraft_storage::{Body as Stored, MemLog, Record, SnapshotKind};
+use crabraft_storage::{Body as Stored, MemLog, Record, SnapshotKind, replay};
 
 const SEED: u64 = 12345;
 
@@ -48,26 +45,23 @@ fn until(sim: &mut Sim, ticks: u64, what: &str, done: impl Fn(&Sim) -> bool) {
     assert!(reached, "never: {what}");
 }
 
-/// The (index, term) pairs of the entries of one node's disk, the snapshot's
-/// `index:term` first.
-fn get_log_entries(sim: &Sim, node: NodeId) -> Vec<(u64, u64)> {
-    let disk = sim.disk(node).expect("node disk exists");
-    let mut entries = Vec::new();
-    for record in disk.records() {
-        match &record.body {
-            Stored::Snapshot { meta, .. } => entries = vec![(meta.index.0, meta.term.0)],
-            Stored::Entries(record_entries) => {
-                for entry in record_entries {
-                    entries.push((entry.index.0, entry.term.0));
-                }
-            }
-        }
-    }
-    entries
+/// The log that a start of this node would find, as (index, term), the snapshot first.
+fn log_of(sim: &Sim, node: NodeId) -> Vec<(u64, u64)> {
+    let found = replay(sim.disk(node).expect("node disk exists").records());
+    let first = (found.snapshot.index.0, found.snapshot.term.0);
+    let entries = found.entries.iter().map(|e| (e.index.0, e.term.0));
+    std::iter::once(first).chain(entries).collect()
+}
+
+/// What a leader knows to be stored on another node.
+fn matched(sim: &Sim, leader: NodeId, peer: NodeId) -> Option<LogIndex> {
+    let status = sim.status(leader)?;
+    let mut peers = status.peers.iter();
+    peers.find(|(id, _)| *id == peer).map(|(_, p)| p.matched)
 }
 
 fn assert_log_entries(sim: &Sim, node: NodeId, expected: &[(u64, u64)]) {
-    let actual = get_log_entries(sim, node);
+    let actual = log_of(sim, node);
     assert!(
         actual == expected,
         "Node {node:?} log mismatch. Actual: {actual:?}, expected: {expected:?}"
@@ -224,9 +218,12 @@ fn run_a_b_c(mut sim: Sim) -> Sim {
     // S1's first message to S3 starts at index 3 and is dropped; when it backs
     // off, the 2:2 batch is accepted. S2 answers the heartbeats and confirms
     // 2:2; its 3:4 batches are dropped.
-    until(&mut sim, 500, "2:2 is persisted on S3", |s| {
-        s.status(NodeId(3))
-            .is_some_and(|st| st.persisted >= LogIndex(2))
+    // S1 has to know that both store 2:2. Before their answers arrive, its commit index is 1
+    // with and without R4, and the assertion below would prove nothing.
+    until(&mut sim, 500, "S1 knows that 2:2 is on S2 and S3", |s| {
+        [2, 3]
+            .iter()
+            .all(|&n| matched(s, NodeId(1), NodeId(n)) == Some(LogIndex(2)))
     });
 
     assert_log_entries(&sim, NodeId(1), &[(1, 1), (2, 2), (3, 4)]);
@@ -279,40 +276,25 @@ fn figure_8_step_d() {
             .is_some_and(|st| st.role == Role::Leader && st.term == Term(5))
     });
 
-    // The first batch to S2, S3 and S4 carries 2:3, which replaces 2:2 on S2
-    // and S3. Disk records are append-only write history: on S2 and S3 the old
-    // 2:2 record stays, 2:3 is written after it. S4 never had 2:2, so 2:3
-    // lands directly after the snapshot.
-    let reached = sim.run_until(sim.now() + 2000 * TICK, |s| {
-        // S2 and S3: 2:3 is at entries[2] (after the old 2:2)
-        let s2_s3_ok = {
-            let entries = get_log_entries(s, NodeId(2));
-            entries.len() > 2 && entries[2] == (2, 3)
-        };
-        // S4: 2:3 is at entries[1] (never had 2:2, so it's at index 1)
-        let s4_ok = {
-            let entries = get_log_entries(s, NodeId(4));
-            entries.len() > 1 && entries[1] == (2, 3)
-        };
-        s2_s3_ok && s4_ok
+    // The first batch to S2, S3 and S4 carries 2:3. It replaces 2:2 on S2 and S3.
+    until(&mut sim, 200, "2:3 is on S2, S3 and S4", |s| {
+        [2, 3, 4]
+            .iter()
+            .all(|&n| log_of(s, NodeId(n)).get(1) == Some(&(2, 3)))
     });
-    assert!(reached.unwrap(), "never: 2:3 is on S2, S3 and S4");
-
-    // S1's log is frozen at the moment of the crash; on the rest, 2:3 is
-    // where 2:2 stood. S5's own no-op 3:5 is already on its disk: it wrote
-    // it the moment it became leader, long before the window closed.
     assert_log_entries(&sim, NodeId(1), &[(1, 1), (2, 2), (3, 4)]);
-    assert_log_entries(&sim, NodeId(2), &[(1, 1), (2, 2), (2, 3)]);
-    assert_log_entries(&sim, NodeId(3), &[(1, 1), (2, 2), (2, 3)]);
-    assert_log_entries(&sim, NodeId(4), &[(1, 1), (2, 3)]);
-    assert_log_entries(&sim, NodeId(5), &[(1, 1), (2, 3), (3, 5)]);
 
-    // 3:5 follows on S2, S3 and S4, and commits 2:3 with it: no property
-    // broke.
-    sim.run_until(sim.now() + 500 * TICK, |_| false).unwrap();
-    assert_log_entries(&sim, NodeId(2), &[(1, 1), (2, 2), (2, 3), (3, 5)]);
-    assert_log_entries(&sim, NodeId(3), &[(1, 1), (2, 2), (2, 3), (3, 5)]);
-    assert_log_entries(&sim, NodeId(4), &[(1, 1), (2, 3), (3, 5)]);
+    // 3:5 follows and commits 2:3 with it. No property broke.
+    until(&mut sim, 200, "S5 commits 3:5", |s| {
+        s.status(NodeId(5))
+            .is_some_and(|st| st.commit == LogIndex(3))
+    });
+    until(&mut sim, 200, "3:5 is on S2, S3 and S4", |s| {
+        [2, 3, 4]
+            .iter()
+            .all(|&n| log_of(s, NodeId(n)) == [(1, 1), (2, 3), (3, 5)])
+    });
+    assert_log_entries(&sim, NodeId(5), &[(1, 1), (2, 3), (3, 5)]);
     let s5 = sim.status(NodeId(5)).unwrap();
     assert_eq!(
         s5.commit,
@@ -383,6 +365,40 @@ fn figure_8_step_e() {
     assert_log_entries(&sim, NodeId(3), &[(1, 1), (2, 2), (3, 4)]);
     // S5, back up with its stale 2:3, reconciles with S1: its entry 2
     // (term 3) conflicts with 2:2 (term 2), so it is replaced together with
-    // 3:4. Its old record stays on disk; the core log ends like the rest.
-    assert_log_entries(&sim, NodeId(5), &[(1, 1), (2, 3), (2, 2), (3, 4)]);
+    // 3:4.
+    assert_log_entries(&sim, NodeId(5), &[(1, 1), (2, 2), (3, 4)]);
+}
+
+/// R5: three nodes start with an entry of term 1 that nobody has committed. The new leader
+/// commits it with its own no-op, without a client, within this many ticks.
+#[test]
+fn a_new_leader_commits_an_old_entry_without_a_client() {
+    const LIMIT: u64 = 10;
+    let old = || {
+        let hard_state = HardState {
+            term: Term(1),
+            vote: None,
+        };
+        let entry = Entry {
+            index: LogIndex(1),
+            term: Term(1),
+            payload: Payload::Command(vec![7]),
+        };
+        let body = Stored::Entries(vec![entry]);
+        let mut log = MemLog::default();
+        log.write(Record { hard_state, body }).unwrap();
+        log.sync().unwrap();
+        log
+    };
+    let logs = vec![old(), old(), old()];
+    let mut sim = Sim::with_logs(SEED, Settings::script(3), logs).unwrap();
+    until(&mut sim, 100, "a leader", |s| s.leader().is_some());
+    let leader = sim.leader().unwrap();
+    assert_eq!(sim.status(leader).unwrap().commit, LogIndex(0));
+    until(&mut sim, LIMIT, "the old entry is committed", |s| {
+        s.status(leader).is_some_and(|st| st.commit >= LogIndex(1))
+    });
+    let committed = sim.record().committed_entry(LogIndex(1)).unwrap();
+    assert_eq!(committed.entry.term, Term(1));
+    assert!(committed.by_term > Term(1));
 }
