@@ -515,10 +515,12 @@ impl Checker {
         if status.role != Role::Leader {
             return;
         }
-        // Up to the leader's commit index everything is in the record.
-        let above = view.entries.iter().rev();
-        for entry in above.take_while(|entry| entry.index > status.commit) {
-            if entry.term >= status.term || self.record.committed.contains_key(&entry.index) {
+        // The record holds every index up to its highest one, so the search from the end
+        // stops at the first that it has.
+        let committed = &self.record.committed;
+        let newer = view.entries.iter().rev();
+        for entry in newer.take_while(|entry| !committed.contains_key(&entry.index)) {
+            if entry.term >= status.term {
                 continue;
             }
             let own = usize::from(status.persisted >= entry.index);
