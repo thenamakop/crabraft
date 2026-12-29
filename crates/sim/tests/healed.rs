@@ -1,6 +1,7 @@
 //! The healed period and its verdict (Sim 8.3). Three nodes with the settings of a script.
 
-use crabraft_core::NodeId;
+use crabraft_core::{Body, NodeId, Payload};
+use crabraft_node::Input;
 use crabraft_sim::schedule::{Entry, Fault, Shape, Target};
 use crabraft_sim::settings::{Settings, TICK};
 use crabraft_sim::trace::{Event, Part};
@@ -50,7 +51,7 @@ fn times(sim: &Sim, of: impl Fn(&Event) -> bool) -> Vec<u64> {
 #[test]
 fn with_the_limit_0_a_run_without_faults_fails() {
     let mut run = sim(200, Vec::new());
-    run.healed_limit = 0;
+    run.healed_limit = Some(0);
     assert_eq!(run.play(), Err(Failure::NoLeader { limit: 0 }));
     let passed = sim(200, Vec::new()).play().unwrap();
     assert!(passed.leader_elected);
@@ -224,6 +225,105 @@ fn the_limit_of_a_run_by_hand() {
     let ticks = 20 * 10 + 3 * 8 + 2 * (2 + r) + r * (t + b + 3);
     assert_eq!(ticks, 267);
     assert_eq!(run.limit(), Some(ticks * TICK));
+}
+
+/// The commands that the healed period gave: the place of the event in the trace, the node
+/// that got it, and the command.
+fn last_commands(sim: &Sim) -> Vec<(usize, NodeId, Vec<u8>)> {
+    let events = sim.trace().events().iter().enumerate();
+    events
+        .skip_while(|(_, t)| t.event != Event::Part { part: Part::Healed })
+        .filter_map(|(place, t)| match &t.event {
+            Event::Feed {
+                node,
+                input: Some(Input::Propose { command, .. }),
+                ..
+            } => Some((place, *node, command.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The nodes whose state machine has applied this command.
+fn applied_by(sim: &Sim, command: &[u8]) -> Vec<u64> {
+    [1, 2, 3]
+        .into_iter()
+        .filter(|&node| {
+            let view = sim.view(NodeId(node)).unwrap();
+            view.entries.iter().any(|entry| {
+                entry.index <= view.sm_applied
+                    && matches!(&entry.payload, Payload::Command(one) if one == command)
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn a_leader_without_progress_in_time_is_its_own_failure() {
+    let mut run = sim(200, Vec::new());
+    // A commit takes two syncs and two messages, which is more than half a tick.
+    run.healed_limit = Some(TICK / 2);
+    assert_eq!(run.play(), Err(Failure::NoProgress { limit: TICK / 2 }));
+}
+
+#[test]
+fn after_a_partition_the_last_command_reaches_every_node() {
+    let mut settings = Settings::script(3);
+    settings.switch = vec![true; 3];
+    settings.max_batch_entries = 1;
+    settings.faulty_ticks = 100;
+    let cut = entry(0, 0, alone(1));
+    let mut run = Sim::with_schedule(SEED, settings, vec![cut]).unwrap();
+    run.seed_commands();
+    run.play().unwrap();
+    let commands = last_commands(&run);
+    let (_, _, last) = commands.last().expect("a last command");
+    // At once, with no further run: node 1 was far behind the other two.
+    assert_eq!(applied_by(&run, last), [1, 2, 3]);
+}
+
+#[test]
+fn a_new_leader_gets_a_new_last_command() {
+    let mut run = sim(200, Vec::new());
+    run.run_until(200 * TICK, |_| false).unwrap();
+    let old = run.leader().unwrap();
+    let term = run.status(old).unwrap().term;
+    // Each call loses one message, so there is one for every message until a new leader.
+    for _ in 0..1000 {
+        run.drop_next(move |message| {
+            (message.from, message.term) == (old, term)
+                && matches!(message.body, Body::AppendEntries { .. })
+        });
+    }
+    run.play().unwrap();
+    let commands = last_commands(&run);
+    let [(_, first_node, first), (place, node, last)] = &commands[..] else {
+        panic!("{commands:?}");
+    };
+    assert_eq!(*first_node, old);
+    assert_ne!(*node, old);
+    assert_ne!(first, last);
+    // The situation was reached: until the new leader got its command, the first one was on
+    // no other node.
+    let reached = run.trace().events()[..*place].iter().any(|t| {
+        let Event::Feed {
+            node,
+            input: Some(Input::Message(message)),
+            ..
+        } = &t.event
+        else {
+            return false;
+        };
+        let Body::AppendEntries { entries, .. } = &message.body else {
+            return false;
+        };
+        let carries = |entry: &crabraft_core::Entry| {
+            matches!(&entry.payload, Payload::Command(one) if one == first)
+        };
+        *node != old && entries.iter().any(carries)
+    });
+    assert!(!reached);
+    assert_eq!(applied_by(&run, last), [1, 2, 3]);
 }
 
 /// The node of the first store of a calm run, and its time.

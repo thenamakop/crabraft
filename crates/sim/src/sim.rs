@@ -1,10 +1,11 @@
 //! The loop of the simulator: events in the order of virtual time, and the nodes they reach
 //! (Sim 4.1, 4.2).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crabraft_core::{
-    Config, ENTRY_OVERHEAD, MAX_COMMAND_BYTES, Message, NodeId, Reason, Role, Status, Term,
+    Config, ENTRY_OVERHEAD, MAX_COMMAND_BYTES, Message, NodeId, Payload, Reason, Role, Status, Term,
 };
 use crabraft_node::{Answer, Ended, Exit, Fed, Input, Node, RequestId, Step, create};
 use crabraft_storage::{Crashed, MemLog, Operation, Planned, Process};
@@ -47,6 +48,10 @@ pub enum Failure {
     MaxEvents(Limit, u64),
     #[error("no common leader within {limit} units of the healed period")]
     NoLeader { limit: u64 },
+    #[error(
+        "the last command was not applied on every node within {limit} units of the healed period"
+    )]
+    NoProgress { limit: u64 },
     #[error("node {node} got a message that is {reason:?}")]
     BadMessage { node: u64, reason: Reason },
     #[error("node {node} ended: {reason}")]
@@ -167,8 +172,9 @@ type Filter = Box<dyn Fn(&Message) -> bool>;
 pub struct Sim {
     pub max_events: u64,
     pub max_trace_events: u64,
-    /// The units of the healed period within which the demand of the phase must be met.
-    pub healed_limit: u64,
+    /// For a test: the units of the healed period within which the demand of the phase must
+    /// be met. Without it, *L* counts.
+    pub healed_limit: Option<u64>,
     /// *L*, from the beginning of the healed period on.
     limit: Option<u64>,
     seed: u64,
@@ -255,7 +261,7 @@ impl Sim {
         let mut sim = Self {
             max_events: MAX_EVENTS,
             max_trace_events: MAX_TRACE_EVENTS,
-            healed_limit: 20 * settings.election_ticks * TICK,
+            healed_limit: None,
             limit: None,
             seed,
             now: 0,
@@ -439,16 +445,86 @@ impl Sim {
         self.run_until(healed, |_| false)?;
         self.now = healed;
         self.begin_healed()?;
-        self.limit = Some(self.progress_limit());
-        let limit = self.healed_limit;
-        // Only moments after the beginning count, so a limit of 0 always fails.
-        let stable = |sim: &Self| sim.now > healed && sim.common_leader();
-        if !self.run_until(healed + limit, stable)? {
-            return Err(Failure::NoLeader { limit });
-        }
+        let formula = self.progress_limit();
+        self.limit = Some(formula);
+        self.demand_progress(healed, self.healed_limit.unwrap_or(formula))?;
         self.write(trace::Event::Part { part: Part::End });
         self.check_all()?;
         Ok(Outcome { leader_elected })
+    }
+
+    /// The demand of the healed period (Sim 8.3): a last command is applied on every node
+    /// within the limit. A leader of another id or term than the one that got it gets a new
+    /// one. Without a leader the run waits.
+    fn demand_progress(&mut self, healed: u64, limit: u64) -> Result<(), Failure> {
+        // The leader and term that got the last command, and the number of its request.
+        let mut given: Option<((NodeId, Term), u64)> = None;
+        let led = Cell::new(false);
+        loop {
+            let asked = given.map(|(leader, _)| leader);
+            let other = |leader: (NodeId, Term)| asked != Some(leader);
+            if let Some(leader) = self.leader_and_term().filter(|&leader| other(leader)) {
+                given = Some((leader, self.give_command(leader.0)?));
+            }
+            let asked = given.map(|(leader, _)| leader);
+            let applied =
+                |sim: &Self| given.is_some_and(|(_, request)| sim.applied_everywhere(request));
+            // Only moments after the beginning count, so a limit of 0 always fails.
+            let done = |sim: &Self| {
+                if sim.now <= healed {
+                    return false;
+                }
+                if !led.get() && sim.common_leader() {
+                    led.set(true);
+                }
+                applied(sim)
+                    || sim
+                        .leader_and_term()
+                        .is_some_and(|leader| asked != Some(leader))
+            };
+            if !self.run_until(healed + limit, done)? {
+                return Err(if led.get() {
+                    Failure::NoProgress { limit }
+                } else {
+                    Failure::NoLeader { limit }
+                });
+            }
+            if applied(self) {
+                return Ok(());
+            }
+        }
+    }
+
+    fn leader_and_term(&self) -> Option<(NodeId, Term)> {
+        let status = self.status(self.leader()?)?;
+        Some((status.id, status.term))
+    }
+
+    /// Whether the state machine of every node has applied the command of this request.
+    fn applied_everywhere(&self, request: u64) -> bool {
+        let command = request.to_le_bytes();
+        self.nodes.values().all(|slot| {
+            slot.node.as_deref().is_some_and(|node| {
+                let applied = node.state().applied();
+                node.log().entries().iter().rev().any(|entry| {
+                    entry.index <= applied
+                        && matches!(&entry.payload, Payload::Command(one) if one[..] == command)
+                })
+            })
+        })
+    }
+
+    /// Gives a node the next command of the run, which is the number of its request as eight
+    /// bytes. Gives back that number.
+    fn give_command(&mut self, leader: NodeId) -> Result<u64, Failure> {
+        let request = RequestId(self.commands);
+        self.commands += 1;
+        let command = request.0.to_le_bytes().to_vec();
+        if self.give(leader, Input::Propose { request, command }) {
+            self.held_back(leader);
+            self.work(leader)?;
+        }
+        Ok(request.0)
     }
 
     /// *L* of Sim 8.3 in units, from the logs as they are now. *X*, the time of a snapshot
@@ -896,21 +972,11 @@ impl Sim {
                 self.write(trace::Event::EntryEnds { entry });
                 self.start_again(node).map(|_| ())
             }
-            Event::Command => {
-                // Without a leader nothing happens and no number is used.
-                let Some(leader) = self.leader() else {
-                    return Ok(());
-                };
-                let request = RequestId(self.commands);
-                self.commands += 1;
-                // The command is the number of the request, as eight bytes.
-                let command = request.0.to_le_bytes().to_vec();
-                if self.give(leader, Input::Propose { request, command }) {
-                    self.held_back(leader);
-                    self.work(leader)?;
-                }
-                Ok(())
-            }
+            // Without a leader nothing happens and no number is used.
+            Event::Command => match self.leader() {
+                Some(leader) => self.give_command(leader).map(drop),
+                None => Ok(()),
+            },
         }
     }
 

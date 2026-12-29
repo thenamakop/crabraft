@@ -13,8 +13,9 @@ const FRESH: u64 = 0xcbf2_9ce4_8422_2325;
 /// The command moments of the script settings: every 5,000 units up to 200,000.
 const SCHEDULED: u64 = 40;
 /// The moment of 5,000 comes before any leader exists, so without a leader nothing happens
-/// and no number is used: of the 40 moments, 39 give a command.
-const GIVEN: u64 = 39;
+/// and no number is used: of the 40 moments, 39 give a command. The healed period gives one
+/// more, its last.
+const GIVEN: u64 = 39 + 1;
 
 fn run() -> Sim {
     let mut sim = Sim::with_schedule(7, Settings::script(3), Vec::new()).unwrap();
