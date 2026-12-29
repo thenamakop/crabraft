@@ -541,6 +541,19 @@ fn accepted_answers_in_either_order_leave_match_at_the_highest() {
     }
 }
 
+/// R8. In the leader's own term the first of these replies would raise `match` and the
+/// commit index, and the second would move `next`.
+#[test]
+fn replies_of_an_earlier_term_change_nothing() {
+    let mut node = leader_of_the_example();
+    let before = peer(&node, 2);
+    assert_eq!(before.pending, Some((LogIndex(11), Round(1))));
+    for body in [accepted(11, 1), rejected(0, 7, 1), stale()] {
+        // `ignored` compares the whole status, so every peer and the commit index too.
+        ignored(&mut node, msg(2, 6, body), Reason::EarlierTerm);
+    }
+}
+
 // The stop (P3, cases 1 and 2). No queued message leaves and every later call fails.
 
 fn stops(mut node: Node, message: Message, reason: StopReason) {
