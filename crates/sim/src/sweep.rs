@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Once;
 
-use crate::counts::{self, Counts, PHASE_2};
+use crate::counts::{self, Counts, PROMISED};
 use crate::{Failure, Outcome, Sim, report, run_into, trace_file};
 
 /// The number of seeds of the sweep: about 46 seconds in the dev profile on the machine where it
@@ -211,7 +211,7 @@ fn caught(run: impl FnOnce() -> Result<Outcome, Failure>) -> Result<Outcome, Fai
 /// One part of the sweep over the seeds from 0 to `N`.
 #[must_use]
 pub fn sweep(part: u64) -> Report {
-    sweep_with(part, N, &Env::read(), PHASE_2, run_into)
+    sweep_with(part, N, &Env::read(), PROMISED, run_into)
 }
 
 /// The sweep with the number of seeds, the environment and the run given. With a seed in the
@@ -261,7 +261,7 @@ pub fn sweep_with(
         let result = caught(|| run(seed, &mut sim));
         report.runs += 1;
         if let Some(sim) = &sim {
-            counts::add(&mut report.counts, &counts::counts(sim.trace()));
+            counts::add(&mut report.counts, &sim.counts());
             let queue_events = sim.queue_events();
             if report
                 .most_queue_events

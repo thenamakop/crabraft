@@ -1,11 +1,12 @@
 //! The checks of each step, on views only (Sim 9.2, Raft 15.2).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crabraft_core::{
     AppendOutcome, Body, Entry, LogIndex, Message, NodeId, Restored, Role, SnapshotMeta, Term,
 };
 
+use crate::counts::Counts;
 use crate::record::{Committed, Origin, Record, Stored};
 use crate::view::{Shared, View};
 
@@ -78,6 +79,12 @@ pub struct Checker {
     members: Vec<NodeId>,
     record: Record,
     views: BTreeMap<NodeId, View>,
+    /// Entries that a log has lost to other content, and how many of them were synced.
+    replaced: u64,
+    replaced_synced: u64,
+    /// Entries of an older term that a leader knew to be on a majority before they were
+    /// committed.
+    waiting: BTreeSet<(LogIndex, Term)>,
 }
 
 impl Checker {
@@ -87,6 +94,9 @@ impl Checker {
             members,
             record: Record::default(),
             views: BTreeMap::new(),
+            replaced: 0,
+            replaced_synced: 0,
+            waiting: BTreeSet::new(),
         }
     }
 
@@ -99,6 +109,19 @@ impl Checker {
     #[cfg(test)]
     pub(crate) fn record_mut(&mut self) -> &mut Record {
         &mut self.record
+    }
+
+    /// The counts that only the views and the record can give (Sim 8.4).
+    #[must_use]
+    pub fn counts(&self) -> Counts {
+        Counts::from([
+            ("replaced entries", self.replaced),
+            ("replaced entries that were synced", self.replaced_synced),
+            (
+                "entries of an older term on a majority",
+                self.waiting.len() as u64,
+            ),
+        ])
     }
 
     #[must_use]
@@ -378,6 +401,11 @@ impl Checker {
                 old.status.role != Role::Leader || old.status.term != view.status.term
             });
         self.note(before, view, event);
+        // After `note`: what this step commits was never waiting.
+        self.count_waiting(view);
+        if let Some(before) = before {
+            self.count_replaced(before, view);
+        }
         ran.push(Property::ElectionSafety);
         self.election_safety(&at, view)?;
         if new_leader {
@@ -463,6 +491,42 @@ impl Checker {
                     });
             }
             previous_term = entry.term;
+        }
+    }
+
+    /// An entry that the log had before and now has other content at its index, or none. What
+    /// a snapshot covers is not replaced, and what a crash loses has no view before.
+    fn count_replaced(&mut self, before: &View, view: &View) {
+        let durable = &before.durable;
+        let above = |entry: &&Entry| entry.index > view.snapshot.index;
+        for old in before.entries.iter().filter(above) {
+            if entry_at(view.snapshot, &view.entries, old.index) != Some(old) {
+                self.replaced += 1;
+                let synced = entry_at(durable.snapshot, &durable.entries, old.index);
+                self.replaced_synced += u64::from(synced == Some(old));
+            }
+        }
+    }
+
+    /// The entries that R4 holds back: of an older term than the leader's, known to it to be
+    /// on a majority, and not committed.
+    fn count_waiting(&mut self, view: &View) {
+        let status = &view.status;
+        if status.role != Role::Leader {
+            return;
+        }
+        // Up to the leader's commit index everything is in the record.
+        let above = view.entries.iter().rev();
+        for entry in above.take_while(|entry| entry.index > status.commit) {
+            if entry.term >= status.term || self.record.committed.contains_key(&entry.index) {
+                continue;
+            }
+            let own = usize::from(status.persisted >= entry.index);
+            let peers = status.peers.iter();
+            let peers = peers.filter(|(_, peer)| peer.matched >= entry.index);
+            if (own + peers.count()) * 2 > self.members.len() {
+                self.waiting.insert((entry.index, entry.term));
+            }
         }
     }
 

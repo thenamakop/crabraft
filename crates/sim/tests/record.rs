@@ -2,7 +2,8 @@
 //! never reaches.
 
 use crabraft_core::{
-    AppendOutcome, Body, Entry, LogIndex, Message, NodeId, Payload, Role, Round, SnapshotMeta, Term,
+    AppendOutcome, Body, Entry, LogIndex, Message, NodeId, Payload, Progress, Role, Round,
+    SnapshotMeta, Term,
 };
 use crabraft_sim::Sim;
 use crabraft_sim::checks::{Checked, Checker, Property, Row, Violation};
@@ -88,6 +89,117 @@ fn elect(checker: &mut Checker, id: u64, term: u64) {
 
 fn broken(checked: Checked) -> Property {
     checked.expect_err("a property is broken").property
+}
+
+/// Replaced entries, those of them that were synced, and old entries on a majority.
+fn raft_counts(checker: &Checker) -> [u64; 3] {
+    let counts = checker.counts();
+    [
+        "replaced entries",
+        "replaced entries that were synced",
+        "entries of an older term on a majority",
+    ]
+    .map(|name| counts[name])
+}
+
+/// The view of a leader that knows these indexes to be stored on nodes 2 and 3, or on 1
+/// and 3.
+fn knows(mut view: View, matched: [(u64, u64); 2]) -> View {
+    view.status.peers = matched
+        .map(|(peer, matched)| {
+            let progress = Progress {
+                next: LogIndex(matched + 1),
+                matched: LogIndex(matched),
+                confirmed: Round(0),
+                active: true,
+                pending: None,
+            };
+            (NodeId(peer), progress)
+        })
+        .to_vec();
+    view
+}
+
+#[test]
+fn replaced_entries_are_counted_and_those_that_were_synced() {
+    let mut checker = three();
+    let mut before = with_log(follower(2, 3, None), &[(1, 1), (2, 1), (3, 1)]);
+    // Entry 3 is only in memory.
+    before.durable.entries = vec![entry(1, 1), entry(2, 1)];
+    checker.fed(before, 1).unwrap();
+    // Another entry at index 2, and none at index 3.
+    let after = with_log(follower(2, 4, None), &[(1, 1), (2, 2)]);
+    checker.fed(after, 2).unwrap();
+    assert_eq!(raft_counts(&checker), [2, 1, 0]);
+}
+
+#[test]
+fn an_entry_lost_in_a_crash_isnt_replaced() {
+    let mut checker = three();
+    let mut before = with_log(follower(2, 3, None), &[(1, 1), (2, 1)]);
+    before.durable.entries = vec![entry(1, 1)];
+    checker.fed(before, 1).unwrap();
+    checker
+        .started(with_log(follower(2, 3, None), &[(1, 1)]), 2)
+        .unwrap();
+    assert_eq!(raft_counts(&checker), [0, 0, 0]);
+}
+
+#[test]
+fn an_entry_behind_a_snapshot_isnt_replaced() {
+    let mut checker = three();
+    checker
+        .fed(with_log(follower(2, 3, None), &[(1, 1), (2, 1)]), 1)
+        .unwrap();
+    let mut after = follower(2, 3, None);
+    after.snapshot = SnapshotMeta {
+        index: LogIndex(1),
+        term: Term(1),
+    };
+    after.entries = vec![entry(2, 1)].into();
+    checker.fed(after, 2).unwrap();
+    assert_eq!(raft_counts(&checker), [0, 0, 0]);
+}
+
+#[test]
+fn an_old_entry_on_a_majority_is_counted_once() {
+    let mut checker = three();
+    elect(&mut checker, 1, 2);
+    let view = knows(with_log(leader(1, 2), &[(1, 1)]), [(2, 1), (3, 0)]);
+    checker.fed(view.clone(), 5).unwrap();
+    checker.fed(view, 6).unwrap();
+    assert_eq!(raft_counts(&checker), [0, 0, 1]);
+}
+
+#[test]
+fn an_old_entry_that_is_already_committed_isnt_counted() {
+    let mut checker = three();
+    elect(&mut checker, 1, 1);
+    let mut first = knows(with_log(leader(1, 1), &[(1, 1)]), [(2, 1), (3, 0)]);
+    first.status.commit = LogIndex(1);
+    checker.fed(first, 5).unwrap();
+    // Node 2 leads term 2 and doesn't know yet that entry 1 is committed.
+    checker.stored(candidate(2, 2), 6).unwrap();
+    checker.stored(follower(1, 2, Some(2)), 7).unwrap();
+    checker.before_send(&granted(1, 2, 2), 8).unwrap();
+    let second = knows(with_log(leader(2, 2), &[(1, 1)]), [(1, 1), (3, 0)]);
+    checker.fed(second, 9).unwrap();
+    assert_eq!(raft_counts(&checker), [0, 0, 0]);
+}
+
+/// The count comes after the commits of the step: an entry that is committed in the step in
+/// which it reaches the majority was never waiting.
+#[test]
+fn an_old_entry_committed_in_the_same_step_isnt_counted() {
+    let mut checker = three();
+    elect(&mut checker, 1, 2);
+    let log = [(1, 1), (2, 2)];
+    let before = knows(with_log(leader(1, 2), &log), [(2, 0), (3, 0)]);
+    checker.fed(before, 5).unwrap();
+    let mut after = knows(with_log(leader(1, 2), &log), [(2, 2), (3, 0)]);
+    after.status.commit = LogIndex(2);
+    checker.fed(after, 6).unwrap();
+    assert_eq!(raft_counts(&checker), [0, 0, 0]);
 }
 
 #[test]

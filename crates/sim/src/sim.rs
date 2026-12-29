@@ -12,6 +12,7 @@ use crabraft_storage::{Crashed, MemLog, Operation, Planned, Process};
 
 use crate::Outcome;
 use crate::checks::{Checked, Checker, Property, Violation};
+use crate::counts::{self, Counts};
 use crate::faults::{self, Faults, Link};
 use crate::network::{Fate, Internal, Network};
 use crate::record::Record;
@@ -426,6 +427,14 @@ impl Sim {
     #[must_use]
     pub fn progress(&self) -> Option<(u64, u64)> {
         self.progress
+    }
+
+    /// What really happened so far (Sim 8.4): the counts of the trace and those of the record.
+    #[must_use]
+    pub fn counts(&self) -> Counts {
+        let mut counts = counts::counts(&self.trace);
+        counts.extend(self.checker.counts());
+        counts
     }
 
     /// The checks that ran at the end of the run.

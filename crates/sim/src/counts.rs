@@ -10,14 +10,18 @@ use crate::trace::{Event, StartResult, Summary, Trace, Way};
 /// By name. A run lists every name, also with 0.
 pub type Counts = BTreeMap<&'static str, u64>;
 
-/// What a sweep of Phase 2 promises: none of these may be 0.
-pub const PHASE_2: &[&str] = &[
+/// What a sweep promises: none of these may be 0.
+pub const PROMISED: &[&str] = &[
     "runs with the switch on",
     "runs with the switch off",
     "runs with the switch mixed",
     "elections",
     "elections without a winner",
     "leaders that stepped down",
+    "commits",
+    "replaced entries",
+    "replaced entries that were synced",
+    "entries of an older term on a majority",
     "crash",
     "killed",
     "power failure",
@@ -62,12 +66,11 @@ fn mode_of(switch: &[bool]) -> usize {
     }
 }
 
-/// The counts of one run. A fault is counted at its first effect, never where its entry
-/// begins.
+/// The counts of one run that its trace gives. A fault is counted at its first effect, never
+/// where its entry begins. The counts of the record are 0 here: `Sim::counts` has them.
 #[must_use]
 pub fn counts(trace: &Trace) -> Counts {
-    let printed = ["commits"].iter().chain(&ELECTIONS);
-    let names = PHASE_2.iter().chain(printed);
+    let names = PROMISED.iter().chain(&ELECTIONS);
     let mut counts: Counts = names.map(|&name| (name, 0)).collect();
     let mut mode = None;
     let mut raft = Raft::default();
@@ -279,7 +282,7 @@ mod tests {
     #[test]
     fn a_run_lists_every_promised_name() {
         let counts = of([]);
-        for name in PHASE_2 {
+        for name in PROMISED {
             assert_eq!(counts.get(name), Some(&0), "{name}");
         }
     }

@@ -1,7 +1,7 @@
 //! What a sweep adds up, and that it fails if something it promises never happened (Sim 8.4).
 
 use crabraft_core::NodeId;
-use crabraft_sim::counts::{Counts, PHASE_2, counts};
+use crabraft_sim::counts::{Counts, PROMISED, counts};
 use crabraft_sim::schedule::{self, Entry, Fault, Shape, Target};
 use crabraft_sim::settings::{Settings, TICK};
 use crabraft_sim::sweep::{Env, Report, sweep_with};
@@ -104,8 +104,8 @@ fn a_schedule_without_effects_gives_0_for_every_fault() {
         (0, disk),
         (0, rate),
     ]));
-    // All but the three switch modes and the three counts of Raft.
-    let faults = PHASE_2.iter().skip(6);
+    // All but the three switch modes and the seven counts of Raft.
+    let faults = PROMISED.iter().skip(10);
     for name in faults {
         assert_eq!(counts[name], 0, "{name}");
     }
@@ -113,10 +113,10 @@ fn a_schedule_without_effects_gives_0_for_every_fault() {
 
 #[test]
 fn the_sweep_prints_its_counts() {
-    let report = sweep_with(0, 400, &SWEEP, PHASE_2, run_into);
+    let report = sweep_with(0, 400, &SWEEP, PROMISED, run_into);
     let text = report.lines().join("\n");
     assert!(report.passed(), "{text}");
-    for name in PHASE_2 {
+    for name in PROMISED {
         assert!(text.contains(&format!("{name} ")), "{name}: {text}");
     }
 }
@@ -132,7 +132,7 @@ fn without_pauses(seed: u64, slot: &mut Option<Sim>) -> Result<Outcome, Failure>
 
 #[test]
 fn a_sweep_with_pause_switched_off_fails() {
-    let report: Report = sweep_with(0, 400, &SWEEP, PHASE_2, without_pauses);
+    let report: Report = sweep_with(0, 400, &SWEEP, PROMISED, without_pauses);
     assert_eq!(report.failures, []);
     assert!(!report.passed());
     let lines = report.lines();
@@ -149,7 +149,7 @@ fn a_replay_demands_no_count() {
         first: None,
         seeds: None,
     };
-    let report = sweep_with(0, 1000, &env, PHASE_2, run_into);
+    let report = sweep_with(0, 1000, &env, PROMISED, run_into);
     let text = report.lines().join("\n");
     assert!(report.passed(), "{text}");
     assert!(!text.contains("is 0"), "{text}");
