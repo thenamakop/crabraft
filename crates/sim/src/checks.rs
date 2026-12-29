@@ -179,8 +179,8 @@ impl Checker {
         let mut ran = self.after_input(view, Row::Advance, event, ran)?;
         if let Some(view) = self.views.get(&id) {
             let at = At::new(Row::Advance, id, event);
-            order_of_indexes(&at, view)?;
             ran.push(Property::OrderOfIndexes);
+            order_of_indexes(&at, view)?;
         }
         Ok(ran)
     }
@@ -295,9 +295,12 @@ impl Checker {
         self.record_own_vote(&view, event);
         let ran = vec![Property::OneVotePerTerm];
         let mut ran = self.after_input(view, Row::Start, event, ran)?;
-        ran.push(Property::StoredState);
         if let Some(view) = self.views.get(&id) {
-            stored_state(&At::new(Row::Start, id, event), view)?;
+            let at = At::new(Row::Start, id, event);
+            ran.push(Property::OrderOfIndexes);
+            order_of_indexes(&at, view)?;
+            ran.push(Property::StoredState);
+            stored_state(&at, view)?;
         }
         Ok(ran)
     }
@@ -678,10 +681,13 @@ impl Checker {
 
         for index in 1..=view.status.commit.0 {
             let idx = LogIndex(index);
-            if idx > view.snapshot.index
-                && idx <= view_last
-                && let Some(committed) = self.record.committed.get(&idx)
-            {
+            if idx > view.snapshot.index && idx <= view_last {
+                // A leader commits first, so a commit that the record doesn't know is wrong.
+                let Some(committed) = self.record.committed.get(&idx) else {
+                    let expected = format!("index {} committed by a leader", idx.0);
+                    let found = format!("commit {} and no leader did", view.status.commit.0);
+                    return Err(at.broken(Property::CommitOrder, expected, found).into());
+                };
                 let current_entry = entry_at(view.snapshot, &view.entries, idx);
                 if current_entry != Some(&committed.entry) {
                     let expected = format!(
@@ -813,7 +819,7 @@ fn order_of_indexes(at: &At, view: &View) -> Result<(), Box<Violation>> {
     Ok(())
 }
 
-/// C1: what a message claims is synced on its sender (Raft 7.3).
+/// C4: a node counts its own vote and its own entries only after the sync.
 fn counted_only_synced(at: &At, view: &View) -> Result<(), Box<Violation>> {
     let status = &view.status;
     let durable = &view.durable;

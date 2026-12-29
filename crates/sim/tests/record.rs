@@ -186,6 +186,7 @@ fn the_row_start_runs_its_checks_in_order() {
             LeaderCompleteness,
             CommitOrder,
             C4,
+            OrderOfIndexes,
             StoredState,
         ])
     );
@@ -444,6 +445,11 @@ fn the_end_check_still_catches_what_no_step_showed() {
 #[test]
 fn the_end_check_catches_a_checksum_no_step_saw() {
     let mut checker = three();
+    elect(&mut checker, 1, 3);
+    let mut leads = with_log(leader(1, 3), &[(1, 3)]);
+    leads.status.commit = LogIndex(1);
+    checker.fed(leads, 4).unwrap();
+    checker.observed(follower(1, 3, Some(1)));
     let mut view1 = follower(1, 3, None);
     view1.entries = vec![entry(1, 3)].into();
     view1.durable.entries = vec![entry(1, 3)];
@@ -522,6 +528,7 @@ fn a_restarted_voter_is_checked_and_passes() {
         Property::LeaderCompleteness,
         Property::CommitOrder,
         Property::C4,
+        Property::OrderOfIndexes,
         Property::StoredState,
     ];
     assert_eq!(ran, Ok(start_row.to_vec()));
@@ -675,7 +682,7 @@ fn a_report_lists_the_entries_that_had_begun() {
     assert_eq!(listed.len(), 1, "{listed:?}");
 }
 
-/// Step 1: The record keeps committed entries after a node that committed them
+/// The record keeps committed entries after a node that committed them
 /// crashes and loses its log.
 #[test]
 fn committed_entry_survives_a_crash_and_log_loss() {
@@ -750,7 +757,7 @@ fn the_record_keeps_the_first_committed_entry() {
     assert_eq!(committed.origin.node, NodeId(1));
 }
 
-// Step 3: Row *Apply*. C2 and Apply order before the step, State Machine Safety after it.
+// The row *Apply*: C2 and Apply order before the step, State Machine Safety after it.
 #[test]
 fn the_row_apply_runs_its_checks_in_order() {
     // Correct neighbour: a first apply at index 1 runs all three checks and returns them in order.
@@ -932,30 +939,7 @@ fn an_index_inside_the_snapshot_on_disk_counts_as_stored() {
     );
 }
 
-/// Deleted-call mutant: C2 check removed from apply → the C2 breaking test must fail (no C2 property).
-/// This documents step 6's deleted-call mutant behaviour: the C2 check must be present for
-/// `an_entry_that_is_applied_without_a_sync_breaks_c2` to catch the violation.
-#[test]
-fn the_row_apply_checks_c2_deleted() {
-    // This test documents the mutant scenario: it asserts the setup is sound (C2 present catches it).
-    // The real mutant campaign in step 6 removes the C2 call from apply() in a throwaway clone
-    // and confirms an_entry_that_is_applied_without_a_sync_breaks_c2 then fails.
-    let mut checker = three();
-    let snapshot = SnapshotMeta {
-        index: LogIndex(0),
-        term: Term(1),
-    };
-    let mut view = follower(1, 3, None);
-    view.snapshot = snapshot;
-    view.entries = vec![entry(1, 3)].into();
-    view.durable.snapshot = snapshot;
-    view.durable.entries = vec![];
-    view.sm_applied = LogIndex(1);
-    let result = checker.apply(view.clone(), 1);
-    assert_eq!(result.unwrap_err().property, Property::C2);
-}
-
-// Step 4: Row *Start*. The points of Feed also for a recovered log.
+// The row *Start*: the points of *Feed* also for a recovered log.
 
 /// After a snapshot position, the first entry is compared with the record using the
 /// snapshot's term: one view that breaks `LogMatching`, and one that looks the same and
@@ -975,6 +959,8 @@ fn the_first_entry_after_a_snapshot_is_compared_with_its_term() {
         view.entries = vec![entry(11, 3)].into();
         view.durable.entries.clone_from(&view.entries);
         view.status.persisted = LogIndex(11);
+        view.status.applied = LogIndex(10);
+        view.status.commit = LogIndex(10);
         view
     };
     let mut checker = three();
@@ -1069,4 +1055,205 @@ fn committed_indexes_inside_the_snapshot_count_as_present() {
     );
 }
 
-// One view per check call, so that no call can go unnoticed (Sim 9.2).
+/// Node 1 leads term 3 with the log 1:1, 2:3 and has committed both.
+fn two_committed() -> Checker {
+    let mut checker = three();
+    elect(&mut checker, 1, 3);
+    let mut leads = with_log(leader(1, 3), &[(1, 1), (2, 3)]);
+    leads.status.commit = LogIndex(2);
+    checker.fed(leads, 5).unwrap();
+    checker
+}
+
+/// Node 2 follows it and has applied both entries.
+fn has_applied_two() -> View {
+    let mut view = with_log(follower(2, 3, Some(1)), &[(1, 1), (2, 3)]);
+    view.status.commit = LogIndex(2);
+    view.status.applied = LogIndex(2);
+    view
+}
+
+/// The broken property and what was expected instead.
+fn expected(checked: Checked) -> (Property, String) {
+    let violation = checked.unwrap_err();
+    (violation.property, violation.expected)
+}
+
+#[test]
+fn a_leader_that_loses_or_changes_an_entry_breaks_leader_append_only() {
+    let mut checker = two_committed();
+    let leads = |log: &[(u64, u64)]| {
+        let mut view = with_log(leader(1, 3), log);
+        view.status.commit = LogIndex(2);
+        view
+    };
+    assert_eq!(broken(checker.fed(leads(&[(1, 1)]), 6)), LeaderAppendOnly);
+    let mut changed = leads(&[(1, 1), (2, 3)]);
+    changed.entries[1].payload = Payload::Command(vec![1]);
+    changed.durable.entries.clone_from(&changed.entries);
+    assert_eq!(broken(checker.fed(changed, 7)), LeaderAppendOnly);
+    // It may append.
+    checker.fed(leads(&[(1, 1), (2, 3), (3, 3)]), 8).unwrap();
+    // A node that no longer leads may lose what wasn't committed.
+    let mut follows = with_log(follower(1, 4, None), &[(1, 1), (2, 3)]);
+    follows.status.commit = LogIndex(2);
+    checker.fed(follows, 9).unwrap();
+}
+
+#[test]
+fn a_number_that_goes_down_breaks_commit_order() {
+    let snapshot = |index, term| SnapshotMeta {
+        index: LogIndex(index),
+        term: Term(term),
+    };
+    let mut compacted = has_applied_two();
+    compacted.snapshot = snapshot(1, 1);
+    compacted.entries.remove(0);
+
+    let mut term = compacted.clone();
+    term.status.term = Term(2);
+    let mut position = compacted.clone();
+    position.snapshot = snapshot(0, 0);
+    position.entries = vec![entry(1, 1), entry(2, 3)].into();
+    let mut applied = compacted.clone();
+    applied.status.applied = LogIndex(1);
+    let mut commit = compacted.clone();
+    commit.status.commit = LogIndex(1);
+
+    for (view, says) in [
+        (term, "term ≥ 3"),
+        (position, "snap.index ≥ 1"),
+        (applied, "applied ≥ 2"),
+        (commit, "commit ≥ 2"),
+    ] {
+        let mut checker = two_committed();
+        checker.fed(compacted.clone(), 6).unwrap();
+        // The same view again is fine.
+        checker.fed(compacted.clone(), 7).unwrap();
+        let found = expected(checker.fed(view, 8));
+        assert_eq!(found, (CommitOrder, says.to_owned()));
+    }
+}
+
+#[test]
+fn a_commit_of_another_entry_breaks_commit_order() {
+    let mut checker = two_committed();
+    let mut other = with_log(follower(2, 3, Some(1)), &[(1, 1), (2, 2)]);
+    other.status.commit = LogIndex(1);
+    // It has another entry at 2, but hasn't committed it.
+    checker.fed(other.clone(), 6).unwrap();
+    other.status.commit = LogIndex(2);
+    let violation = checker.fed(other, 7).unwrap_err();
+    assert_eq!(violation.property, CommitOrder);
+    let first = Origin {
+        node: NodeId(1),
+        event: 5,
+    };
+    assert_eq!(violation.recorded, Some(first));
+}
+
+/// A follower learns the commit index from a leader, so it can't be ahead of all of them.
+#[test]
+fn a_commit_that_no_leader_made_breaks_commit_order() {
+    let mut checker = two_committed();
+    let mut ahead = with_log(follower(2, 3, Some(1)), &[(1, 1), (2, 3), (3, 3)]);
+    ahead.status.commit = LogIndex(2);
+    checker.fed(ahead.clone(), 6).unwrap();
+    ahead.status.commit = LogIndex(3);
+    let found = expected(checker.fed(ahead, 7));
+    assert_eq!(found, (CommitOrder, "index 3 committed by a leader".into()));
+}
+
+#[test]
+fn each_pair_of_indexes_can_break_order_of_indexes() {
+    // The snapshot covers 1, entry 2 follows.
+    let good = || {
+        let mut view = has_applied_two();
+        view.snapshot = SnapshotMeta {
+            index: LogIndex(1),
+            term: Term(1),
+        };
+        view.entries.remove(0);
+        view.status.persisted = LogIndex(2);
+        view
+    };
+    two_committed().advanced(good(), 6).unwrap();
+
+    let mut position = good();
+    position.status.applied = LogIndex(0);
+    let mut applied = good();
+    applied.status.commit = LogIndex(1);
+    let mut commit = good();
+    commit.status.commit = LogIndex(3);
+    let mut persisted = good();
+    persisted.status.persisted = LogIndex(3);
+    for (view, says) in [
+        (position, "snap.index 1 ≤ applied 0"),
+        (applied, "applied 2 ≤ commit 1"),
+        (commit, "commit 3 ≤ last 2"),
+        (persisted, "persisted 3 ≤ last 2"),
+    ] {
+        let found = expected(two_committed().advanced(view.clone(), 6));
+        assert_eq!(found, (OrderOfIndexes, says.to_owned()));
+        let found = expected(two_committed().started(view, 6));
+        assert_eq!(found, (OrderOfIndexes, says.to_owned()));
+    }
+}
+
+/// What counts is the term of the leader that committed an entry, not the entry's own.
+#[test]
+fn a_leader_from_before_the_commit_may_lack_the_entry() {
+    let mut checker = three();
+    elect(&mut checker, 2, 2);
+    checker.fed(leader(2, 2), 4).unwrap();
+    // Node 1 wins term 3 with node 3 alone, so node 2 hears nothing of it.
+    checker.stored(candidate(1, 3), 4).unwrap();
+    checker.stored(follower(3, 3, Some(1)), 4).unwrap();
+    checker.before_send(&granted(3, 1, 3), 4).unwrap();
+    let mut leads = with_log(leader(1, 3), &[(1, 1), (2, 3)]);
+    leads.status.commit = LogIndex(2);
+    checker.fed(leads, 5).unwrap();
+    let by_term = checker
+        .record()
+        .committed_entry(LogIndex(1))
+        .unwrap()
+        .by_term;
+    assert_eq!(by_term, Term(3));
+    // Node 2 still thinks that it leads term 2, without 1:1.
+    checker.fed(leader(2, 2), 6).unwrap();
+}
+
+/// The end checks every log once more, also a view that no row has compared.
+#[test]
+fn the_end_checks_each_property_of_a_log() {
+    let end = |view: View| {
+        let mut checker = two_committed();
+        // Node 2 wins term 4 with node 3.
+        let log = [(1, 1), (2, 3)];
+        checker.stored(with_log(candidate(2, 4), &log), 6).unwrap();
+        checker.stored(follower(3, 4, Some(2)), 6).unwrap();
+        checker.before_send(&granted(3, 2, 4), 6).unwrap();
+        checker.fed(with_log(leader(2, 4), &log), 6).unwrap();
+        checker.at_end(7).unwrap();
+        checker.observed(view);
+        broken(checker.at_end(8))
+    };
+    let mut other = has_applied_two();
+    other.entries[1].payload = Payload::Command(vec![1]);
+    assert_eq!(end(other), LogMatching);
+    assert_eq!(end(leader(2, 4)), LeaderCompleteness);
+    let mut persisted = has_applied_two();
+    persisted.status.persisted = LogIndex(3);
+    assert_eq!(end(persisted), OrderOfIndexes);
+    let mut commit = has_applied_two();
+    commit.entries.pop();
+    commit.status.applied = LogIndex(1);
+    commit.entries.push(entry(2, 2));
+    // The record has to know 2:2, or Log Matching reports it first.
+    let mut checker = two_committed();
+    let mut shown = commit.clone();
+    shown.status.commit = LogIndex(1);
+    checker.fed(shown, 6).unwrap();
+    checker.observed(commit);
+    assert_eq!(broken(checker.at_end(7)), CommitOrder);
+}
