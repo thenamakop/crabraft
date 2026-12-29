@@ -7,7 +7,7 @@ use crabraft_core::{
 };
 
 use crate::record::{Committed, Origin, Record, Stored};
-use crate::view::View;
+use crate::view::{Shared, View};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Property {
@@ -112,7 +112,7 @@ impl Checker {
     }
 
     /// What is durable of a node, calculated again from its disk at the end of a run.
-    pub fn recalculated(&mut self, node: NodeId, durable: Restored) {
+    pub fn recalculated(&mut self, node: NodeId, durable: Shared<Restored>) {
         if let Some(view) = self.views.get_mut(&node) {
             view.durable = durable;
         }
@@ -349,31 +349,48 @@ impl Checker {
     }
 
     /// The points that the rows *Feed*, *Advance* and *Start* share (Sim 9.2).
-    fn after_input(&mut self, view: View, row: Row, event: u64, mut ran: Vec<Property>) -> Checked {
+    fn after_input(&mut self, view: View, row: Row, event: u64, ran: Vec<Property>) -> Checked {
+        let before = self.views.remove(&view.status.id);
+        let checked = self.compared(before.as_ref(), &view, row, event, ran);
+        match (&checked, before) {
+            (Ok(_), _) => self.observed(view),
+            // A report shows the node as it was before the step that broke something.
+            (Err(_), Some(before)) => self.observed(before),
+            (Err(_), None) => {}
+        }
+        checked
+    }
+
+    fn compared(
+        &mut self,
+        before: Option<&View>,
+        view: &View,
+        row: Row,
+        event: u64,
+        mut ran: Vec<Property>,
+    ) -> Checked {
         let at = At::new(row, view.status.id, event);
-        let before = self.views.get(&at.node).cloned();
         let new_leader = view.status.role == Role::Leader
-            && before.as_ref().is_none_or(|old| {
+            && before.is_none_or(|old| {
                 old.status.role != Role::Leader || old.status.term != view.status.term
             });
-        self.note(&view, event);
+        self.note(before, view, event);
         ran.push(Property::ElectionSafety);
-        self.election_safety(&at, &view)?;
+        self.election_safety(&at, view)?;
         if new_leader {
             ran.push(Property::ElectedByAMajority);
             self.elected(&at, view.status.term)?;
         }
         ran.push(Property::LeaderAppendOnly);
-        Self::leader_append_only(&at, before.as_ref(), &view)?;
+        Self::leader_append_only(&at, before, view)?;
         ran.push(Property::LogMatching);
-        self.logs_match(&at, &view)?;
+        self.logs_match(&at, view)?;
         ran.push(Property::LeaderCompleteness);
-        self.leader_completeness(&at, &view)?;
+        self.leader_completeness(&at, view)?;
         ran.push(Property::CommitOrder);
-        self.commit_order(&at, before.as_ref(), &view)?;
+        self.commit_order(&at, before, view)?;
         ran.push(Property::C4);
-        counted_only_synced(&at, &view)?;
-        self.observed(view);
+        counted_only_synced(&at, view)?;
         Ok(ran)
     }
 
@@ -392,7 +409,7 @@ impl Checker {
 
     /// Puts a leader and the entries that are new in this log into the record. It compares
     /// with the view before, and never asks the core what changed.
-    fn note(&mut self, view: &View, event: u64) {
+    fn note(&mut self, before: Option<&View>, view: &View, event: u64) {
         let origin = Origin {
             node: view.status.id,
             event,
@@ -404,12 +421,12 @@ impl Checker {
                 .entry(view.status.term)
                 .or_insert(origin);
             // Record newly committed entries: compare the new view's commit with the previous view's commit.
-            if let Some(before) = self.views.get(&view.status.id) {
+            if let Some(before) = before {
                 // The new view may have a higher commit index.
                 if view.status.commit > before.status.commit {
                     // For each index in the log that is now committed but was not before,
                     // record the committed entry with the leader's term and origin.
-                    for entry in &view.entries {
+                    for entry in view.entries.iter() {
                         let idx = LogIndex(entry.index.0);
                         // Only record an index that was not committed before and is committed now.
                         if before.status.commit < idx && idx <= view.status.commit {
@@ -427,10 +444,9 @@ impl Checker {
                 }
             }
         }
-        let old = self.views.get(&view.status.id);
         let mut previous_term = view.snapshot.term;
-        for entry in &view.entries {
-            let seen = old.is_some_and(|old| {
+        for entry in view.entries.iter() {
+            let seen = before.is_some_and(|old| {
                 entry_at(old.snapshot, &old.entries, entry.index) == Some(entry)
             });
             if !seen {
@@ -514,11 +530,14 @@ impl Checker {
 
     fn logs_match(&self, at: &At, view: &View) -> Result<(), Box<Violation>> {
         let mut previous_term = view.snapshot.term;
-        for entry in &view.entries {
-            let found = format!(
-                "index {} term {} after term {}: {:?}",
-                entry.index.0, entry.term.0, previous_term.0, entry.payload
-            );
+        for entry in view.entries.iter() {
+            // Only for a report: this loop runs over the whole log after every input.
+            let found = || {
+                format!(
+                    "index {} term {} after term {}: {:?}",
+                    entry.index.0, entry.term.0, previous_term.0, entry.payload
+                )
+            };
             match self.record.entry(entry.index, entry.term) {
                 Some(stored)
                     if stored.payload == entry.payload && stored.previous_term == previous_term => {
@@ -533,13 +552,13 @@ impl Checker {
                         stored.origin.node.0,
                         stored.origin.event
                     );
-                    let mut broken = at.broken(Property::LogMatching, expected, found);
+                    let mut broken = at.broken(Property::LogMatching, expected, found());
                     broken.recorded = Some(stored.origin);
                     return Err(broken.into());
                 }
                 None => {
                     let expected = "an entry that some step has shown".to_owned();
-                    return Err(at.broken(Property::LogMatching, expected, found).into());
+                    return Err(at.broken(Property::LogMatching, expected, found()).into());
                 }
             }
             previous_term = entry.term;
@@ -835,7 +854,7 @@ fn stored_state(at: &At, view: &View) -> Result<(), Box<Violation>> {
     if status.term == durable.term
         && status.vote == durable.vote
         && view.snapshot == durable.snapshot
-        && view.entries == durable.entries
+        && *view.entries == durable.entries
     {
         return Ok(());
     }

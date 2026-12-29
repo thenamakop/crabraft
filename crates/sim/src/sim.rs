@@ -698,7 +698,7 @@ impl Sim {
         };
         let result = StartResult::Started(summary(&node));
         // The start has synced the whole disk.
-        let view = View::of(&node, durable_of(node.disk()));
+        let view = View::of(&node, durable_of(node.disk()), None);
         slot.start += 1;
         slot.node = Some(Box::new(node));
         let start = slot.start;
@@ -992,7 +992,7 @@ impl Sim {
                 (Step::Store, _) | (_, None) => durable_of(node.disk()),
                 (_, Some(before)) => before.durable.clone(),
             };
-            let view = View::of(node, durable);
+            let view = View::of(node, durable, self.checker.view(id));
             if let Some(event) = event {
                 self.write(event);
             }

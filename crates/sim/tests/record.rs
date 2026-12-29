@@ -52,7 +52,8 @@ fn entry(index: u64, term: u64) -> Entry {
 
 /// The same log in memory and on disk. `list` has index and term.
 fn with_log(mut view: View, list: &[(u64, u64)]) -> View {
-    view.entries = list.iter().map(|&(i, t)| entry(i, t)).collect();
+    let entries: Vec<Entry> = list.iter().map(|&(i, t)| entry(i, t)).collect();
+    view.entries = entries.into();
     view.durable.entries.clone_from(&view.entries);
     view.status.persisted = view.entries.last().map_or(LogIndex(0), |e| e.index);
     view
@@ -444,7 +445,7 @@ fn the_end_check_still_catches_what_no_step_showed() {
 fn the_end_check_catches_a_checksum_no_step_saw() {
     let mut checker = three();
     let mut view1 = follower(1, 3, None);
-    view1.entries = vec![entry(1, 3)];
+    view1.entries = vec![entry(1, 3)].into();
     view1.durable.entries = vec![entry(1, 3)];
     view1.checksum = 100;
     view1.sm_applied = LogIndex(1);
@@ -452,7 +453,7 @@ fn the_end_check_catches_a_checksum_no_step_saw() {
     view1.status.persisted = LogIndex(1);
     checker.apply(view1, 5).unwrap();
     let mut view2 = follower(2, 3, None);
-    view2.entries = vec![entry(1, 3)];
+    view2.entries = vec![entry(1, 3)].into();
     view2.durable.entries = vec![entry(1, 3)];
     view2.checksum = 200;
     view2.sm_applied = LogIndex(1);
@@ -496,7 +497,7 @@ fn durable_is_what_a_power_failure_leaves() {
         for node in NODES {
             let mut disk = sim.disk(node).unwrap().clone();
             disk.power_failure(false);
-            assert_eq!(replay(disk.records()), sim.view(node).unwrap().durable);
+            assert_eq!(replay(disk.records()), *sim.view(node).unwrap().durable);
         }
     }
     let leader = sim.leader().unwrap();
@@ -760,7 +761,7 @@ fn the_row_apply_runs_its_checks_in_order() {
     };
     let mut view = follower(1, 3, None);
     view.snapshot = snapshot;
-    view.entries = vec![entry(1, 3)];
+    view.entries = vec![entry(1, 3)].into();
     view.durable.snapshot = snapshot;
     view.durable.entries = vec![entry(1, 3)];
     view.checksum = 7;
@@ -775,7 +776,7 @@ fn the_row_apply_runs_its_checks_in_order() {
     // Apply order: 2 == 1+1. C2 and StateMachineSafety also pass.
     let mut view2 = follower(1, 3, None);
     view2.snapshot = snapshot;
-    view2.entries = vec![entry(1, 3), entry(2, 3)];
+    view2.entries = vec![entry(1, 3), entry(2, 3)].into();
     view2.durable.snapshot = snapshot;
     view2.durable.entries = vec![entry(1, 3), entry(2, 3)];
     view2.checksum = 11;
@@ -801,7 +802,7 @@ fn an_entry_that_is_applied_without_a_sync_breaks_c2() {
     };
     let mut view = follower(1, 3, None);
     view.snapshot = snapshot;
-    view.entries = vec![entry(1, 3)];
+    view.entries = vec![entry(1, 3)].into();
     view.durable.snapshot = snapshot;
     view.durable.entries = vec![]; // No entry on disk
     view.sm_applied = LogIndex(1);
@@ -823,14 +824,14 @@ fn an_apply_that_skips_an_index_breaks_apply_order() {
     // before view with sm_applied=0
     let mut before = follower(1, 3, None);
     before.snapshot = snapshot;
-    before.entries = vec![entry(1, 3)];
+    before.entries = vec![entry(1, 3)].into();
     before.durable.snapshot = snapshot;
     before.durable.entries = vec![entry(1, 3)];
     checker.observed(before);
     // applying at index 3 with log synced up to 3
     let mut view = follower(1, 3, None);
     view.snapshot = snapshot;
-    view.entries = vec![entry(1, 3), entry(2, 3), entry(3, 3)];
+    view.entries = vec![entry(1, 3), entry(2, 3), entry(3, 3)].into();
     view.durable.entries = vec![entry(1, 3), entry(2, 3), entry(3, 3)];
     view.durable.snapshot = snapshot;
     view.sm_applied = LogIndex(3);
@@ -851,7 +852,7 @@ fn the_row_apply_checks_state_machine_safety_entry() {
     };
     let mut fed_view = leader(1, 3);
     fed_view.snapshot = snapshot;
-    fed_view.entries = vec![entry(1, 3)];
+    fed_view.entries = vec![entry(1, 3)].into();
     fed_view.durable.snapshot = snapshot;
     fed_view.durable.entries = vec![entry(1, 3)];
     fed_view.status.commit = LogIndex(1);
@@ -862,7 +863,7 @@ fn the_row_apply_checks_state_machine_safety_entry() {
     // Node 2 applies index 1 with entry(1,4), which differs from the committed entry(1,3).
     let mut apply_view = follower(2, 3, None);
     apply_view.snapshot = snapshot;
-    apply_view.entries = vec![entry(1, 4)];
+    apply_view.entries = vec![entry(1, 4)].into();
     apply_view.durable.snapshot = snapshot;
     apply_view.durable.entries = vec![entry(1, 4)];
     apply_view.sm_applied = LogIndex(1);
@@ -885,7 +886,7 @@ fn the_row_apply_checks_state_machine_safety_checksum() {
     // First node applies index 1 with checksum 100 → records state[1] = (100, origin).
     let mut view1 = follower(1, 3, None);
     view1.snapshot = snapshot;
-    view1.entries = vec![entry(1, 3)];
+    view1.entries = vec![entry(1, 3)].into();
     view1.durable.snapshot = snapshot;
     view1.durable.entries = vec![entry(1, 3)];
     view1.checksum = 100;
@@ -894,7 +895,7 @@ fn the_row_apply_checks_state_machine_safety_checksum() {
     // Second node applies the same index 1 with a different checksum 200 → breaks StateMachineSafety.
     let mut view2 = follower(2, 3, None);
     view2.snapshot = snapshot;
-    view2.entries = vec![entry(1, 3)];
+    view2.entries = vec![entry(1, 3)].into();
     view2.durable.entries = vec![entry(1, 3)];
     view2.durable.snapshot = snapshot;
     view2.checksum = 200;
@@ -915,7 +916,7 @@ fn an_index_inside_the_snapshot_on_disk_counts_as_stored() {
     };
     let mut view = follower(1, 3, None);
     view.snapshot = snapshot;
-    view.entries = vec![entry(3, 2)]; // index 3 ≤ snapshot.index 5
+    view.entries = vec![entry(3, 2)].into(); // index 3 ≤ snapshot.index 5
     view.durable.snapshot = snapshot;
     view.durable.entries = vec![]; // no entries on disk
     view.sm_applied = LogIndex(3);
@@ -946,7 +947,7 @@ fn the_row_apply_checks_c2_deleted() {
     };
     let mut view = follower(1, 3, None);
     view.snapshot = snapshot;
-    view.entries = vec![entry(1, 3)];
+    view.entries = vec![entry(1, 3)].into();
     view.durable.snapshot = snapshot;
     view.durable.entries = vec![];
     view.sm_applied = LogIndex(1);
@@ -971,7 +972,7 @@ fn the_first_entry_after_a_snapshot_is_compared_with_its_term() {
         };
         view.snapshot = snapshot;
         view.durable.snapshot = snapshot;
-        view.entries = vec![entry(11, 3)];
+        view.entries = vec![entry(11, 3)].into();
         view.durable.entries.clone_from(&view.entries);
         view.status.persisted = LogIndex(11);
         view
