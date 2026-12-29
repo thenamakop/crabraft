@@ -294,7 +294,11 @@ fn figure_8_step_d() {
             .iter()
             .all(|&n| log_of(s, NodeId(n)) == [(1, 1), (2, 3), (3, 5)])
     });
-    assert_log_entries(&sim, NodeId(5), &[(1, 1), (2, 3), (3, 5)]);
+    // Nothing breaks afterwards either.
+    sim.run_until(sim.now() + 500 * TICK, |_| false).unwrap();
+    for node in [2, 3, 4, 5] {
+        assert_log_entries(&sim, NodeId(node), &[(1, 1), (2, 3), (3, 5)]);
+    }
     let s5 = sim.status(NodeId(5)).unwrap();
     assert_eq!(
         s5.commit,
