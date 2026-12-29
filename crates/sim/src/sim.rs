@@ -177,6 +177,8 @@ pub struct Sim {
     pub healed_limit: Option<u64>,
     /// *L*, from the beginning of the healed period on.
     limit: Option<u64>,
+    /// The units that the demand of the healed period took, and the limit they count against.
+    progress: Option<(u64, u64)>,
     seed: u64,
     settings: Settings,
     now: u64,
@@ -263,6 +265,7 @@ impl Sim {
             max_trace_events: MAX_TRACE_EVENTS,
             healed_limit: None,
             limit: None,
+            progress: None,
             seed,
             now: 0,
             handled: 0,
@@ -418,6 +421,13 @@ impl Sim {
         self.limit
     }
 
+    /// How many units of the healed period the demand took, and the limit of this run.
+    /// `None` until it is met.
+    #[must_use]
+    pub fn progress(&self) -> Option<(u64, u64)> {
+        self.progress
+    }
+
     /// The checks that ran at the end of the run.
     #[must_use]
     pub fn checked_at_end(&self) -> &[Property] {
@@ -490,6 +500,7 @@ impl Sim {
                 });
             }
             if applied(self) {
+                self.progress = Some((self.now - healed, limit));
                 return Ok(());
             }
         }

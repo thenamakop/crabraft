@@ -75,6 +75,9 @@ pub struct Report {
     pub most_queue_events: Option<(u64, u64)>,
     /// The seed and the trace events of the run with the most trace events.
     pub most_trace_events: Option<(u64, u64)>,
+    /// The seed of the run that used the largest share of its limit in the healed period, and
+    /// that share in per cent, rounded up.
+    pub largest_share: Option<(u64, u64)>,
     /// Set for a replay.
     pub replay: Option<Env>,
     /// The file of the readable trace of a replay.
@@ -146,6 +149,11 @@ impl Report {
             if let Some((seed, events)) = self.most_trace_events {
                 lines.push(format!(
                     "sweep_{part}: the most trace events of one run: {events} of seed {seed}"
+                ));
+            }
+            if let Some((seed, percent)) = self.largest_share {
+                lines.push(format!(
+                    "sweep_{part}: the largest share of L of one run: {percent} % of seed {seed}"
                 ));
             }
         } else {
@@ -267,6 +275,12 @@ pub fn sweep_with(
                 .is_none_or(|(_, most)| trace_events > most)
             {
                 report.most_trace_events = Some((seed, trace_events));
+            }
+            if let Some((used, limit)) = sim.progress() {
+                let percent = (used * 100).div_ceil(limit);
+                if report.largest_share.is_none_or(|(_, most)| percent > most) {
+                    report.largest_share = Some((seed, percent));
+                }
             }
         }
         match result {

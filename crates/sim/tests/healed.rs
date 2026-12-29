@@ -4,8 +4,9 @@ use crabraft_core::{Body, NodeId, Payload};
 use crabraft_node::Input;
 use crabraft_sim::schedule::{Entry, Fault, Shape, Target};
 use crabraft_sim::settings::{Settings, TICK};
+use crabraft_sim::sweep::{Env, sweep_with};
 use crabraft_sim::trace::{Event, Part};
-use crabraft_sim::{Failure, Sim};
+use crabraft_sim::{Failure, Sim, run_into};
 
 const SEED: u64 = 7;
 
@@ -324,6 +325,31 @@ fn a_new_leader_gets_a_new_last_command() {
     });
     assert!(!reached);
     assert_eq!(applied_by(&run, last), [1, 2, 3]);
+}
+
+/// The share of the limit that the run of a seed used, in per cent and rounded up, read from
+/// the trace: the demand is met when the part *End* begins.
+fn share(seed: u64) -> u64 {
+    let mut slot = None;
+    run_into(seed, &mut slot).unwrap();
+    let run = slot.unwrap();
+    let began = |part| times(&run, |e| *e == Event::Part { part })[0];
+    let used = began(Part::End) - began(Part::Healed);
+    (used * 100).div_ceil(run.limit().unwrap())
+}
+
+#[test]
+fn the_sweep_prints_the_largest_share_of_the_limit() {
+    let (percent, seed) = [0, 4, 8, 12]
+        .map(|seed| (share(seed), seed))
+        .into_iter()
+        .max_by_key(|&(percent, seed)| (percent, std::cmp::Reverse(seed)))
+        .unwrap();
+    let env = Env::default();
+    let lines = sweep_with(0, 16, &env, &[], run_into).lines();
+    let expected =
+        format!("sweep_0: the largest share of L of one run: {percent} % of seed {seed}");
+    assert!(lines.contains(&expected), "{expected}: {lines:#?}");
 }
 
 /// The node of the first store of a calm run, and its time.
