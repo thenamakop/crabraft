@@ -16,6 +16,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       # With no arguments this installs the toolchain from rust-toolchain.toml.
@@ -24,6 +25,9 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
+      # The first run must not measure the compiler too.
+      - name: Build the sweep
+        run: cargo nextest run -p crabraft-sim --locked --no-run
       # The default profile shows the report lines of a passing sweep, so the
       # two largest numbers of events of each run are in the log.
       - name: Three measured runs
