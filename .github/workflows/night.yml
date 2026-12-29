@@ -26,15 +26,19 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
+      # 2^32 + the number of this workflow run times M. The shell calculates it, because
+      # an expression of a workflow has no arithmetic. A repeated run keeps its number.
       - name: The first seed of this nightly run
-        run: echo "the nightly sweep starts at seed ${{ 4294967296 + github.run_number * 107200 }}"
-      # M = 107200 seeds, from 2^32 + the run number times M; the sweep fails
-      # if M were below the full sweep, so a forgotten variable can never
-      # make a sweep smaller.
+        shell: bash
+        run: |
+          first=$((4294967296 + GITHUB_RUN_NUMBER * 107200))
+          echo "CRAB_FIRST=$first" >> "$GITHUB_ENV"
+          echo "the nightly sweep starts at seed $first"
+      # M = 107200 seeds from CRAB_FIRST on. The sweep fails if M were below the full
+      # sweep, so a forgotten variable can never make a sweep smaller.
       - name: Run the nightly sweep
         env:
           CRAB_HASHES: sweep
-          CRAB_FIRST: ${{ 4294967296 + github.run_number * 107200 }}
           CRAB_SEEDS: "107200"
         run: cargo nextest run -p crabraft-sim --locked -E 'binary(sweep)'
       # The hash files of the sweep, one artifact per system.
@@ -58,7 +62,8 @@ jobs:
         with:
           name: nightly-hashes-windows-latest
           path: hashes-windows
-      - name: The first seed of this nightly run
-        run: echo "the nightly sweep started at seed ${{ 4294967296 + github.run_number * 107200 }}"
       - name: Compare the hash files of the two systems
-        run: python3 .github/scripts/compare_hashes.py hashes-ubuntu hashes-windows ${{ 4294967296 + github.run_number * 107200 }} 107200
+        run: |
+          first=$((4294967296 + GITHUB_RUN_NUMBER * 107200))
+          echo "the nightly sweep started at seed $first"
+          python3 .github/scripts/compare_hashes.py hashes-ubuntu hashes-windows "$first" 107200
