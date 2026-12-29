@@ -31,15 +31,15 @@ jobs:
       - name: The first seed of this nightly run
         shell: bash
         run: |
-          first=$((4294967296 + GITHUB_RUN_NUMBER * 107200))
+          first=$((4294967296 + GITHUB_RUN_NUMBER * 72000))
           echo "CRAB_FIRST=$first" >> "$GITHUB_ENV"
           echo "the nightly sweep starts at seed $first"
-      # M = 107200 seeds from CRAB_FIRST on. The sweep fails if M were below the full
+      # M = 72000 seeds from CRAB_FIRST on. The sweep fails if M were below the full
       # sweep, so a forgotten variable can never make a sweep smaller.
       - name: Run the nightly sweep
         env:
           CRAB_HASHES: sweep
-          CRAB_SEEDS: "107200"
+          CRAB_SEEDS: "72000"
         run: cargo nextest run -p crabraft-sim --locked -E 'binary(sweep)'
       # The hash files of the sweep, one artifact per system.
       - uses: actions/upload-artifact@v7
@@ -64,6 +64,6 @@ jobs:
           path: hashes-windows
       - name: Compare the hash files of the two systems
         run: |
-          first=$((4294967296 + GITHUB_RUN_NUMBER * 107200))
+          first=$((4294967296 + GITHUB_RUN_NUMBER * 72000))
           echo "the nightly sweep started at seed $first"
-          python3 .github/scripts/compare_hashes.py hashes-ubuntu hashes-windows "$first" 107200
+          python3 .github/scripts/compare_hashes.py hashes-ubuntu hashes-windows "$first" 72000

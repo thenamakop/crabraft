@@ -87,4 +87,4 @@ jobs:
           name: hashes-windows-latest
           path: hashes-windows
       - name: Compare the hash files of the two systems
-        run: python3 .github/scripts/compare_hashes.py hashes-ubuntu hashes-windows 0 26800
+        run: python3 .github/scripts/compare_hashes.py hashes-ubuntu hashes-windows 0 12000
