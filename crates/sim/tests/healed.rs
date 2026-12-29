@@ -228,6 +228,56 @@ fn the_limit_of_a_run_by_hand() {
     assert_eq!(run.limit(), Some(ticks * TICK));
 }
 
+/// Node 1, a follower, crashes at tick 40, and its restart would come long after the run.
+fn with_a_node_down() -> Sim {
+    let mut settings = Settings::script(3);
+    settings.heartbeat_ticks = 2;
+    settings.election_ticks = 10;
+    settings.max_batch_entries = 2;
+    settings.faulty_ticks = 100;
+    let crash = Fault::Crash {
+        target: Target::Node(NodeId(1)),
+        power: false,
+        k: 0,
+        restart_after: 10_000 * TICK,
+    };
+    let mut sim = Sim::with_schedule(SEED, settings, vec![entry(0, 40, crash)]).unwrap();
+    sim.seed_commands();
+    sim
+}
+
+/// Sim 8.3: *t* and *b* are taken after the nodes that were down have started. A node that
+/// has just started has applied nothing.
+#[test]
+fn a_node_that_was_down_counts_for_the_limit() {
+    let mut twin = with_a_node_down();
+    twin.run_until(100 * TICK, |_| false).unwrap();
+    assert!(twin.status(NodeId(1)).is_none(), "node 1 is down");
+    // The terms, the last index and the applied index of the two that run.
+    let others: Vec<(Vec<u64>, u64, u64)> = [2, 3]
+        .map(|node| {
+            let view = twin.view(NodeId(node)).unwrap();
+            let mut terms: Vec<u64> = view.entries.iter().map(|e| e.term.0).collect();
+            terms.dedup();
+            let last = view.entries.last().map_or(0, |e| e.index.0);
+            (terms, last, view.sm_applied.0)
+        })
+        .to_vec();
+    assert_eq!(others, [(vec![1], 19, 18), (vec![1], 18, 18)]);
+
+    let mut run = with_a_node_down();
+    run.play().unwrap();
+    // 20E, n times W, 2 times (heartbeat_ticks + R), and R times (t + b + 3).
+    let r = 3; // 2D + 2S = 1.5 ticks, rounded up, plus 1.
+    let t = 1; // Only term 1.
+    // From index 0, applied on node 1 after its start, to 19 in batches of 2, rounded up.
+    // Without node 1 it would be 1, from 18 to 19.
+    let b = 10;
+    let ticks = 20 * 10 + 3 * 8 + 2 * (2 + r) + r * (t + b + 3);
+    assert_eq!(ticks, 276);
+    assert_eq!(run.limit(), Some(ticks * TICK));
+}
+
 /// The commands that the healed period gave: the place of the event in the trace, the node
 /// that got it, and the command.
 fn last_commands(sim: &Sim) -> Vec<(usize, NodeId, Vec<u8>)> {
