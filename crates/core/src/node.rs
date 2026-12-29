@@ -102,7 +102,7 @@ pub struct Node {
     pub(crate) peers: BTreeMap<NodeId, Progress>,
     pub(crate) round: Round,
     beat: u64,
-    pub(crate) broadcast_due: bool,
+    broadcast_due: bool,
     /// Messages for the next `Ready`.
     outbox: Vec<Message>,
     outstanding: Option<Outstanding>,
@@ -426,7 +426,7 @@ impl Node {
         });
     }
 
-    /// Starts a round: one `AppendEntries` to every peer. Entries go along from ticket 13 on.
+    /// Starts a round: one `AppendEntries` to every peer. Entries go along where no batch waits.
     fn broadcast(&mut self) -> Result<(), Error> {
         let Some(round) = self.round.0.checked_add(1) else {
             return Err(self.stop(StopReason::Overflow));

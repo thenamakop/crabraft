@@ -1640,7 +1640,7 @@ fn at_most_one_unanswered_batch_per_peer_and_answer_clears_it() {
 }
 
 #[test]
-fn batch_answered_by_later_round_re_sends() {
+fn a_batch_that_a_later_round_doesnt_confirm_is_sent_again() {
     let mut node = leader();
     // The first round already carries entry 1; it is still unanswered.
     node.propose(vec![10]).unwrap();
@@ -1660,15 +1660,15 @@ fn batch_answered_by_later_round_re_sends() {
     // `next` is still 1, so the heartbeat looks back to index 0, which no term owns.
     assert_eq!(hb.body, append(0, 0, vec![], 0, 2));
 
-    // Answering a later round counts as the answer: the batch is cleared.
-    node.step(msg(2, 1, accepted(1, 2))).unwrap();
+    // The peer answers the later round without the entry of the batch. So the batch was lost.
+    node.step(msg(2, 1, accepted(0, 2))).unwrap();
     assert_eq!(peer(&node, 2).pending, None);
-    assert_eq!(node.status().commit, LogIndex(1));
+    assert_eq!(peer(&node, 2).matched, LogIndex(0));
 
-    // The lost entry 2 is sent again, at the next chance.
+    // Entry 1 is sent again without another heartbeat, with entry 2 behind it.
     let resend = sent(&mut node);
     let to_2 = resend.iter().find(|m| m.to == NodeId(2)).unwrap();
-    assert_eq!(to_2.body, append(1, 1, vec![cmd(2, 10)], 1, 2));
+    assert_eq!(to_2.body, append(0, 0, vec![entry(1, 1), cmd(2, 10)], 0, 2));
 }
 
 #[test]
@@ -1741,7 +1741,7 @@ fn both_batch_limits_are_respected() {
 }
 
 #[test]
-fn ready_ends_after_finite_calls_when_next_is_at_or_below_snapshot() {
+fn a_peer_that_needs_a_snapshot_hears_only_the_next_heartbeat() {
     let restored = Restored {
         term: Term(1),
         snapshot: SnapshotMeta {
@@ -1762,14 +1762,23 @@ fn ready_ends_after_finite_calls_when_next_is_at_or_below_snapshot() {
     node.step(msg(2, 2, rejected(0, 5, 1))).unwrap();
     assert!(peer(&node, 2).next <= LogIndex(10));
 
-    // First ready after broadcast_due sends heartbeat.
-    let ready1 = node.ready().unwrap();
-    assert!(ready1.is_some());
-    node.advance().unwrap();
+    // Nothing leaves before the next heartbeat (Raft 9.1). An answer to each rejection would
+    // go back and forth without a pause until the snapshot is there.
+    assert_eq!(node.ready().unwrap(), None);
 
-    // Subsequent ready returns None because no broadcast is due and next <= snapshot.
-    let ready2 = node.ready().unwrap();
-    assert_eq!(ready2, None);
+    let round = node.status().round;
+    node.tick().unwrap();
+    let messages = node.ready().unwrap().unwrap().messages;
+    node.advance().unwrap();
+    assert_eq!(node.status().round, Round(round.0 + 1));
+    let to_2: Vec<_> = messages.iter().filter(|m| m.to == NodeId(2)).collect();
+    assert_eq!(to_2.len(), 1);
+    assert!(matches!(
+        &to_2[0].body,
+        Body::AppendEntries { prev_index: LogIndex(10), prev_term: Term(1), entries, .. }
+            if entries.is_empty()
+    ));
+    assert_eq!(node.ready().unwrap(), None);
 }
 
 #[test]

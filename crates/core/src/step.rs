@@ -387,7 +387,7 @@ impl Node {
             snapshot
         } else if prev_index > self.log.last_index() {
             // Our log is too short. Nothing is taken.
-            self.reject(leader, prev_index, prev_term, round);
+            self.reject(leader, prev_index, round);
             return Ok(());
         } else if let Some(term) = self.log.term_at(prev_index)
             && term != prev_term
@@ -402,7 +402,7 @@ impl Node {
                 return Err(error);
             }
             // A real conflict at the starting point.
-            self.reject(leader, prev_index, prev_term, round);
+            self.reject(leader, prev_index, round);
             return Ok(());
         } else {
             prev_index
@@ -465,13 +465,7 @@ impl Node {
 
     /// The message says something we cannot take: a hint that moves the leader's `next`
     /// (Raft design 9.3), clamped above the commit index.
-    fn reject(
-        &mut self,
-        leader: crate::types::NodeId,
-        prev_index: LogIndex,
-        _prev_term: Term,
-        round: Round,
-    ) {
+    fn reject(&mut self, leader: crate::types::NodeId, prev_index: LogIndex, round: Round) {
         let (conflict_term, first) = match self.log.term_at(prev_index) {
             Some(term) => (term, self.log.first_of(term)),
             _ => (Term(0), LogIndex(self.log.last_index().0.saturating_add(1))),
@@ -527,11 +521,6 @@ impl Node {
                 peer.next = peer.next.min(target).max(floor);
                 // Raft design 9.3: the pending batch is cleared by a rejection.
                 peer.pending = None;
-                // 9.1: a drop to the snapshot position waits for the next broadcast,
-                // which asks the caller for a snapshot transfer (6.4).
-                if peer.next <= self.log.snapshot().index {
-                    self.broadcast_due = true;
-                }
             }
             AppendOutcome::StaleTerm => {}
         }
