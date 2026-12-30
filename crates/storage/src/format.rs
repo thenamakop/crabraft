@@ -76,6 +76,210 @@ pub enum Content {
 #[error("the content doesn't fit in a record")]
 pub struct DoesNotFit;
 
+/// Why the bytes at an offset are no record of this log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Broken {
+    /// Below 50, above [`MAX_RECORD_BYTES`], or more than the file holds (rule K6).
+    Length,
+    Checksum,
+    /// A record of another segment (rule K7, as the next two).
+    Segment,
+    Position,
+    Sequence,
+}
+
+/// A record whose length, checksum, place and number are right. See [`content`] for the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Frame<'a> {
+    pub len: u64,
+    pub sequence: u64,
+    kind: u8,
+    term: u64,
+    voted: u8,
+    vote: u64,
+    body: &'a [u8],
+}
+
+/// Why a record with a right checksum can't be read. Such a record is no damage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Undecodable {
+    /// A header of another format. The magic number and the version keep their positions.
+    OtherFormat { magic: [u8; 8], version: u16 },
+    /// A type or a content that this version doesn't know.
+    Unknown,
+}
+
+/// Reads fields from the front of a slice.
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn bytes<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let (head, rest) = self.0.split_first_chunk()?;
+        self.0 = rest;
+        Some(*head)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        self.bytes().map(|[byte]| byte)
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        self.bytes().map(u64::from_le_bytes)
+    }
+}
+
+/// The record at the offset `at` of the file of `segment`. `sequence` is the number that it
+/// has to have, `None` for the first record that is read.
+///
+/// # Errors
+/// The first condition that fails, in the order of [`Broken`].
+pub fn frame(
+    file: &[u8],
+    at: u64,
+    segment: u64,
+    sequence: Option<u64>,
+) -> Result<Frame<'_>, Broken> {
+    let start = usize::try_from(at).ok();
+    let rest = start.and_then(|at| file.get(at..)).unwrap_or_default();
+    let fixed = rest.first_chunk::<FIXED>().ok_or(Broken::Length)?;
+    // All fields are inside the fixed bytes, so none of the reads comes up short.
+    let mut fields = Reader(fixed);
+    let length = fields.bytes::<4>().unwrap_or_default();
+    let stored = u32::from_le_bytes(fields.bytes().unwrap_or_default());
+    let found_segment = fields.u64().unwrap_or_default();
+    let position = fields.u64().unwrap_or_default();
+    let number = fields.u64().unwrap_or_default();
+    let kind = fields.u8().unwrap_or_default();
+    let term = fields.u64().unwrap_or_default();
+    let voted = fields.u8().unwrap_or_default();
+    let vote = fields.u64().unwrap_or_default();
+
+    let len = u32::from_le_bytes(length);
+    let len_fits = usize::try_from(len)
+        .ok()
+        .filter(|&len| len >= FIXED && u64::try_from(len).is_ok_and(|len| len <= MAX_RECORD_BYTES));
+    let record = len_fits
+        .and_then(|len| rest.get(..len))
+        .ok_or(Broken::Length)?;
+    if checksum(&length, record.get(8..).unwrap_or_default()) != stored {
+        return Err(Broken::Checksum);
+    }
+    if found_segment != segment {
+        return Err(Broken::Segment);
+    }
+    if position != at {
+        return Err(Broken::Position);
+    }
+    if sequence.is_some_and(|sequence| sequence != number) {
+        return Err(Broken::Sequence);
+    }
+    Ok(Frame {
+        len: u64::from(len),
+        sequence: number,
+        kind,
+        term,
+        voted,
+        vote,
+        body: record.get(FIXED..).unwrap_or_default(),
+    })
+}
+
+/// The term and the vote that a record carries, and what it says.
+///
+/// # Errors
+/// [`Undecodable`].
+pub fn content(frame: &Frame<'_>) -> Result<(HardState, Content), Undecodable> {
+    let mut body = Reader(frame.body);
+    // Checked first: another format may have other fields behind these two.
+    if frame.kind == 1 {
+        let magic = body.bytes().ok_or(Undecodable::Unknown)?;
+        let version = u16::from_le_bytes(body.bytes().ok_or(Undecodable::Unknown)?);
+        if magic != MAGIC || version != VERSION {
+            return Err(Undecodable::OtherFormat { magic, version });
+        }
+    }
+    let vote = match (frame.voted, frame.vote) {
+        (0, 0) => None,
+        (1, node) => Some(NodeId(node)),
+        _ => return Err(Undecodable::Unknown),
+    };
+    let content = match frame.kind {
+        1 => header(&mut body).map(Content::Header),
+        2 => Some(Content::Created),
+        3 => postcard::take_from_bytes(body.0)
+            .ok()
+            .map(|(entries, rest)| {
+                body.0 = rest;
+                Content::Entries(entries)
+            }),
+        4 => body.u64().map(|next| Content::Link { next }),
+        5 => snapshot(&mut body),
+        _ => None,
+    };
+    // Bytes that are left over are an error too.
+    let content = content
+        .filter(|_| body.0.is_empty())
+        .ok_or(Undecodable::Unknown)?;
+    let hard_state = HardState {
+        term: Term(frame.term),
+        vote,
+    };
+    Ok((hard_state, content))
+}
+
+/// The body of a header behind the magic number and the version.
+fn header(body: &mut Reader<'_>) -> Option<Header> {
+    let cluster = body.u64()?;
+    let node = NodeId(body.u64()?);
+    let count = usize::from(body.u8()?);
+    if !(1..=MAX_MEMBERS).contains(&count) {
+        return None;
+    }
+    let mut members = Vec::with_capacity(count);
+    for slot in 0..MAX_MEMBERS {
+        let member = body.u64()?;
+        if slot < count {
+            members.push(NodeId(member));
+        } else if member != 0 {
+            return None;
+        }
+    }
+    let snapshot = match body.u8()? {
+        0 if body.bytes::<36>()? == [0; 36] => None,
+        1 => Some(snapshot_ref(body)?),
+        _ => return None,
+    };
+    Some(Header {
+        cluster,
+        node,
+        members,
+        snapshot,
+        last_index: LogIndex(body.u64()?),
+        last_term: Term(body.u64()?),
+    })
+}
+
+fn snapshot_ref(body: &mut Reader<'_>) -> Option<SnapshotRef> {
+    Some(SnapshotRef {
+        index: LogIndex(body.u64()?),
+        term: Term(body.u64()?),
+        file: body.u64()?,
+        len: body.u64()?,
+        checksum: u32::from_le_bytes(body.bytes()?),
+    })
+}
+
+/// The body of a snapshot record.
+fn snapshot(body: &mut Reader<'_>) -> Option<Content> {
+    let kind = match body.u8()? {
+        1 => SnapshotKind::Install,
+        2 => SnapshotKind::Compact,
+        _ => return None,
+    };
+    let file = snapshot_ref(body)?;
+    Some(Content::Snapshot { kind, file })
+}
+
 /// The bytes of one record, with the term and the vote of the moment it is written.
 ///
 /// # Errors
@@ -334,5 +538,229 @@ mod tests {
             encode(place(1, 0, 1), state(0, None), &header),
             Err(DoesNotFit)
         );
+    }
+
+    /// The created record as the first record of segment 1.
+    fn small() -> Vec<u8> {
+        encode(place(1, 0, 1), state(0, None), &Content::Created).unwrap()
+    }
+
+    /// Makes the length field and the checksum fit the first `length` bytes.
+    fn seal(record: &mut [u8], length: u32) {
+        let field = length.to_le_bytes();
+        record[..4].copy_from_slice(&field);
+        let after = record.get(8..length as usize).unwrap_or_default();
+        let checksum = crc32c::crc32c_append(crc32c::crc32c(&field), after);
+        record[4..8].copy_from_slice(&checksum.to_le_bytes());
+    }
+
+    /// A record with this length field and a checksum that fits it, in a file that is large
+    /// enough.
+    fn of_length(length: u64) -> Vec<u8> {
+        let mut file = small();
+        let size = usize::try_from(length).unwrap().max(file.len());
+        file.resize(size, 0);
+        seal(&mut file, u32::try_from(length).unwrap());
+        file
+    }
+
+    fn broken(file: &[u8]) -> Option<Broken> {
+        frame(file, 0, 1, Some(1)).err()
+    }
+
+    /// What `content` says about a record after `change`, with a checksum that fits again.
+    fn changed(record: &[u8], change: impl FnOnce(&mut Vec<u8>)) -> Result<(), Undecodable> {
+        let mut record = record.to_vec();
+        change(&mut record);
+        let length = u32::try_from(record.len()).unwrap();
+        seal(&mut record, length);
+        let number = u64::from_le_bytes(record[24..32].try_into().unwrap());
+        let found = frame(&record, 0, 1, Some(number)).unwrap();
+        content(&found).map(|_| ())
+    }
+
+    fn at_the_start(content: &Content) -> Vec<u8> {
+        encode(place(1, 0, 1), state(3, Some(2)), content).unwrap()
+    }
+
+    #[test]
+    fn every_record_reads_back_as_it_was_written() {
+        let kind = SnapshotKind::Compact;
+        let contents = [
+            header(None, 0, 0),
+            header(Some(SNAPSHOT), 9, 4),
+            Content::Created,
+            Content::Entries(Vec::new()),
+            Content::Entries(vec![
+                entry(300, 2, Payload::Noop),
+                entry(301, 3, Payload::Command(b"abc".to_vec())),
+            ]),
+            Content::Link { next: 2 },
+            Content::Snapshot {
+                kind,
+                file: SNAPSHOT,
+            },
+            Content::Snapshot {
+                kind: SnapshotKind::Install,
+                file: SNAPSHOT,
+            },
+        ];
+        for written in contents {
+            for hard_state in [state(0, None), state(3, Some(2))] {
+                let mut file = vec![0; 100];
+                file.extend(encode(place(7, 100, 9), hard_state, &written).unwrap());
+                let found = frame(&file, 100, 7, Some(9)).unwrap();
+                assert_eq!((found.len, found.sequence), (file.len() as u64 - 100, 9));
+                assert_eq!(frame(&file, 100, 7, None), Ok(found));
+                assert_eq!(content(&found), Ok((hard_state, written.clone())));
+            }
+        }
+    }
+
+    #[test]
+    fn zeros_at_the_end_are_no_record() {
+        let mut file = small();
+        file.resize(200, 0);
+        assert_eq!(frame(&file, 50, 1, None), Err(Broken::Length));
+    }
+
+    #[test]
+    fn a_length_of_0() {
+        assert_eq!(broken(&of_length(0)), Some(Broken::Length));
+    }
+
+    #[test]
+    fn a_length_of_49() {
+        assert_eq!(broken(&of_length(50)), None);
+        assert_eq!(broken(&of_length(49)), Some(Broken::Length));
+    }
+
+    #[test]
+    fn a_length_above_the_maximum() {
+        assert_eq!(broken(&of_length(MAX_RECORD_BYTES)), None);
+        let above = of_length(MAX_RECORD_BYTES + 1);
+        assert_eq!(broken(&above), Some(Broken::Length));
+    }
+
+    #[test]
+    fn a_record_that_the_file_does_not_hold() {
+        let file = small();
+        assert_eq!(broken(&file[..49]), Some(Broken::Length));
+        assert_eq!(frame(&file, 1000, 1, None), Err(Broken::Length));
+        let longer = encode(place(1, 0, 1), state(0, None), &Content::Link { next: 2 }).unwrap();
+        assert_eq!(broken(&longer[..57]), Some(Broken::Length));
+    }
+
+    #[test]
+    fn the_checksum_covers_the_length() {
+        let mut file = small();
+        let without_the_length = crc32c::crc32c(&file[8..]).to_le_bytes();
+        file[4..8].copy_from_slice(&without_the_length);
+        assert_eq!(broken(&file), Some(Broken::Checksum));
+    }
+
+    #[test]
+    fn a_record_of_another_segment() {
+        assert_eq!(frame(&small(), 0, 2, Some(1)), Err(Broken::Segment));
+    }
+
+    #[test]
+    fn a_record_at_another_position() {
+        let mut file = vec![0; 10];
+        file.extend(small());
+        assert_eq!(frame(&file, 10, 1, Some(1)), Err(Broken::Position));
+    }
+
+    #[test]
+    fn a_record_with_another_number() {
+        assert_eq!(frame(&small(), 0, 1, Some(2)), Err(Broken::Sequence));
+    }
+
+    #[test]
+    fn every_changed_byte_makes_a_record_invalid() {
+        let file = at_the_start(&Content::Entries(vec![entry(1, 1, Payload::Noop)]));
+        assert_eq!(broken(&file), None);
+        for offset in 0..file.len() {
+            for change in 1..=u8::MAX {
+                let mut file = file.clone();
+                file[offset] ^= change;
+                assert!(broken(&file).is_some(), "byte {offset} ^ {change}");
+            }
+        }
+    }
+
+    #[test]
+    fn bytes_left_over_after_the_entries_are_an_error() {
+        let entries = at_the_start(&Content::Entries(vec![entry(1, 1, Payload::Noop)]));
+        assert_eq!(changed(&entries, |_| {}), Ok(()));
+        assert_eq!(
+            changed(&entries, |record| record.push(0)),
+            Err(Undecodable::Unknown)
+        );
+    }
+
+    #[test]
+    fn another_format_is_named() {
+        let record = at_the_start(&header(None, 0, 0));
+        assert_eq!(
+            changed(&record, |record| record[50] = b'x'),
+            Err(Undecodable::OtherFormat {
+                magic: *b"xrabraft",
+                version: 1
+            })
+        );
+        // A newer format may have a longer header.
+        let newer = changed(&record, |record| {
+            record[58] = 2;
+            record.push(9);
+        });
+        assert_eq!(
+            newer,
+            Err(Undecodable::OtherFormat {
+                magic: MAGIC,
+                version: 2
+            })
+        );
+    }
+
+    #[test]
+    fn unknown_content_with_a_right_checksum() {
+        let header_record = at_the_start(&header(None, 0, 0));
+        let created = at_the_start(&Content::Created);
+        let link = at_the_start(&Content::Link { next: 2 });
+        let snapshot = at_the_start(&Content::Snapshot {
+            kind: SnapshotKind::Install,
+            file: SNAPSHOT,
+        });
+        // Offsets: 32 type, 41 voted, 42 vote. In a header: 76 number of members, 77 their
+        // ids, 149 whether there is a snapshot, 150 its reference.
+        for (name, record, offset, value) in [
+            ("type 0", &created, 32, 0),
+            ("type 6", &created, 32, 6),
+            ("voted 2", &created, 41, 2),
+            ("a vote without voted", &created, 41, 0),
+            ("no members", &header_record, 76, 0),
+            ("ten members", &header_record, 76, 10),
+            ("an unused member id", &header_record, 77 + 3 * 8, 1),
+            ("a snapshot flag of 2", &header_record, 149, 2),
+            ("a reference without a flag", &header_record, 150, 1),
+            ("snapshot kind 3", &snapshot, 50, 3),
+        ] {
+            let found = changed(record, |record| record[offset] = value);
+            assert_eq!(found, Err(Undecodable::Unknown), "{name}");
+        }
+        for (name, record) in [
+            ("header", &header_record),
+            ("created", &created),
+            ("link", &link),
+            ("snapshot", &snapshot),
+        ] {
+            let longer = changed(record, |record| record.push(0));
+            assert_eq!(longer, Err(Undecodable::Unknown), "{name} too long");
+        }
+        for (name, record) in [("link", &link), ("snapshot", &snapshot)] {
+            let shorter = changed(record, |record| record.truncate(record.len() - 1));
+            assert_eq!(shorter, Err(Undecodable::Unknown), "{name} too short");
+        }
     }
 }
