@@ -742,6 +742,8 @@ A **snapshot reference** is index (8), term (8), file number (8), file length (8
 
 **H = 202 + 50 = 252 bytes** is the length of a segment 1 that holds only the header and the created record. Section 13.8 depends on it being fixed.
 
+**Fixed values.** The magic number is the eight bytes `crabraft`, and the format version is 1. In a header, the byte in front of the snapshot reference is 1 if there is one, and otherwise 0, followed by 36 zero bytes. The kind of a snapshot record is 1 for install and 2 for compact.
+
 In every future format, the first 50 bytes of a record, the magic number and the format version stay at these positions, so that a newer or older file is recognized instead of being taken for damage. After the version, postcard is used only for the entries. Variants are only added at the end, and bytes left over after decoding are an error.
 
 **Why every record repeats term and vote.** It protects no vote: if the last records are damaged, the copies in them are damaged too. It gives one format, lets recovery take the state from the last valid record, makes old segments deletable, and keeps a split `Ready` safe (section 13.5).
