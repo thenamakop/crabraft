@@ -3,15 +3,16 @@
 
 use std::collections::BTreeSet;
 
-use crabraft_core::{NodeId, Restored};
+use crabraft_core::{ConfigError, NodeId, Restored};
 use crabraft_storage::disk::{Disk, Rules};
 use crabraft_storage::{
-    CreateError, Files, Log, Operation, Planned, RealFiles, create, decide, fingerprint,
+    Cause, CreateError, Files, Identity, Log, Operation, Planned, RealFiles, StorageFailed, create,
+    decide, fingerprint,
 };
 
 use crate::folders::{Folder, empty, identity, on_disk, on_files, segment};
 use crate::restart::Noted;
-use crate::writing::{FAILURES, HALF, PARTS, large, power_failure};
+use crate::writing::{FAILURES, HALF, PARTS, large, open, power_failure};
 
 #[test]
 fn the_fingerprint_is_that_of_the_design() {
@@ -293,5 +294,290 @@ fn a_new_node_has_these_bytes_and_starts() {
         assert_eq!(on_files, found);
         let started = Log::open(RealFiles::new(&path), &identity(), large());
         drop(started.map_err(|(error, _)| error).unwrap());
+    }
+}
+
+/// Creation on this folder is refused before any operation is tried, on the simulated disk and
+/// on real files, and no byte changes.
+fn refused(test: &str, folder: &Folder) -> CreateError {
+    let mut disk = folder.disk();
+    let before = on_disk(&disk);
+    disk.process().plan(1, Planned { tag: 0, part: 0 });
+    let result = create(&mut disk, &identity());
+    assert!(disk.process().crashed().is_none(), "an operation was tried");
+    disk.kill();
+    assert_eq!(on_disk(&disk), before);
+    let path = folder.real(test);
+    let before = on_files(&path);
+    assert_eq!(create(&mut RealFiles::new(&path), &identity()), result);
+    assert_eq!(on_files(&path), before);
+    result.unwrap_err()
+}
+
+fn used(found: &str) -> CreateError {
+    CreateError::Used {
+        found: found.to_owned(),
+    }
+}
+
+/// The offsets of the header, of the created record, and the length of a new segment 1.
+const HEADER: usize = 40;
+const CREATED: usize = 210;
+const NEW: usize = 252;
+
+#[test]
+fn a_used_folder_is_refused_unchanged() {
+    let long = format!("{} with {} bytes", segment(1), Folder::six().len(1));
+    assert_eq!(refused("used", &Folder::six()), used(&long));
+    // Without LOCK, and none appears.
+    let mut folder = Folder::six();
+    folder.files.remove("LOCK");
+    assert_eq!(refused("used_no_lock", &folder), used(&long));
+    // A start refuses a log that is damaged everywhere, and creating again does too.
+    let mut folder = Folder::six();
+    for byte in folder.files.get_mut(&segment(1)).unwrap() {
+        *byte ^= 1;
+    }
+    let refusal = decide(&mut folder.disk(), &identity()).unwrap_err();
+    assert_eq!(refusal.reason.code(), "F4");
+    assert_eq!(refused("used_damaged", &folder), used(&long));
+}
+
+#[test]
+fn segment_1_may_be_made_again_only_up_to_252_bytes_without_a_created_record() {
+    let mut folder = Folder::new();
+    assert_eq!(folder.len(1), NEW);
+    folder.damage(1, CREATED);
+    let mut disk = folder.disk();
+    create(&mut disk, &identity()).unwrap();
+    assert_eq!(on_disk(&disk), on_disk(&Folder::new().disk()));
+    let mut files = RealFiles::new(folder.real("again_252"));
+    create(&mut files, &identity()).unwrap();
+
+    folder.append(1, &[0]);
+    let longer = format!("{} with 253 bytes", segment(1));
+    assert_eq!(refused("used_253", &folder), used(&longer));
+
+    // A valid created record counts, whatever the header looks like.
+    let mut folder = Folder::new();
+    folder.damage(1, HEADER);
+    let created = format!("a created record in {}", segment(1));
+    assert_eq!(refused("used_created", &folder), used(&created));
+}
+
+#[test]
+fn any_other_file_is_refused() {
+    for name in [
+        segment(2),
+        "snapshot-0000000000000001.snap".to_owned(),
+        "notes".to_owned(),
+    ] {
+        let mut folder = Folder::default();
+        folder.files.insert(name.clone(), Vec::new());
+        assert_eq!(refused(&format!("used_{name}"), &folder), used(&name));
+    }
+    // A folder inside, which the simulated disk doesn't have.
+    let path = empty("used_folder_inside");
+    std::fs::create_dir_all(path.join("inside")).unwrap();
+    let result = create(&mut RealFiles::new(&path), &identity());
+    assert_eq!(result, Err(used("inside")));
+    assert_eq!(on_files(&path), [("inside".to_owned(), None)]);
+}
+
+#[test]
+fn creation_is_refused_while_another_process_holds_the_lock() {
+    let mut folder = Folder::new();
+    folder.damage(1, CREATED);
+    folder.rival = true;
+    let mut disk = folder.disk();
+    let before = on_disk(&disk);
+    // The first operation makes the folder, which is there. Nothing else is tried.
+    disk.process().plan(2, Planned { tag: 0, part: 0 });
+    assert_eq!(create(&mut disk, &identity()), Err(CreateError::InUse));
+    assert!(disk.process().crashed().is_none(), "an operation was tried");
+    assert_eq!(on_disk(&disk), before);
+
+    let path = folder.real("in_use");
+    let before = on_files(&path);
+    let mut other = RealFiles::new(&path);
+    other.lock().unwrap();
+    let result = create(&mut RealFiles::new(&path), &identity());
+    assert_eq!(result, Err(CreateError::InUse));
+    drop(other);
+    assert_eq!(on_files(&path), before);
+}
+
+/// Another creation finishes between the first look at the folder and the lock.
+#[test]
+fn the_folder_is_looked_at_again_under_the_lock() {
+    let mut noted = Noted::new(Disk::new(Rules::Posix));
+    noted.rival = Some(Folder::new());
+    let result = create(&mut noted, &identity());
+    let created = format!("a created record in {}", segment(1));
+    assert_eq!(result, Err(used(&created)));
+    noted.disk.kill();
+    assert_eq!(on_disk(&noted.disk), on_disk(&Folder::new().disk()));
+}
+
+#[test]
+fn a_wrong_member_list_touches_nothing() {
+    let ids = |ids: &[u64]| ids.iter().map(|&id| NodeId(id)).collect::<Vec<_>>();
+    for (members, error) in [
+        (ids(&[2, 1]), ConfigError::UnsortedMembers),
+        (ids(&[2, 2]), ConfigError::DuplicateMember),
+        ((1..=10).map(NodeId).collect(), ConfigError::TooManyMembers),
+        (Vec::new(), ConfigError::NoMembers),
+        (ids(&[1, 3]), ConfigError::NotAMember),
+    ] {
+        let wrong = Identity {
+            members,
+            ..identity()
+        };
+        let mut disk = Disk::new(Rules::Posix);
+        disk.process().plan(1, Planned { tag: 0, part: 0 });
+        let result = create(&mut disk, &wrong);
+        assert_eq!(result, Err(CreateError::Members(error)));
+        assert!(disk.process().crashed().is_none(), "an operation was tried");
+    }
+    let path = empty("members");
+    let wrong = Identity {
+        members: Vec::new(),
+        ..identity()
+    };
+    assert!(create(&mut RealFiles::new(&path), &wrong).is_err());
+    assert!(!path.exists());
+}
+
+#[test]
+fn the_messages_and_exit_codes_of_a_refused_creation() {
+    let failed = StorageFailed {
+        file: String::new(),
+        cause: Cause::DoesNotFit,
+    };
+    for (error, code, message) in [
+        (
+            CreateError::InUse,
+            Some(20),
+            "another process is using node",
+        ),
+        (
+            used("notes"),
+            Some(20),
+            "node already holds data: notes. Nothing was changed",
+        ),
+        (
+            CreateError::Failed(failed.clone()),
+            Some(21),
+            "storage failed at : DoesNotFit",
+        ),
+        (
+            CreateError::NotDurable(failed),
+            Some(21),
+            "couldn't make node durable. Delete the folder, then run the create command again",
+        ),
+        (
+            CreateError::Members(ConfigError::NoMembers),
+            None,
+            "there is no member",
+        ),
+    ] {
+        assert_eq!(error.exit_code(), code, "{error:?}");
+        assert_eq!(error.message("node"), message, "{error:?}");
+    }
+}
+
+/// The folders on which creation is run, for errors: none yet, and an unfinished one.
+fn before_creation() -> [Disk; 2] {
+    [Disk::new(Rules::Posix), unfinished(Rules::Posix)]
+}
+
+fn is_folder_sync(kind: Operation) -> bool {
+    matches!(kind, Operation::SyncFolder | Operation::SyncParent)
+}
+
+#[test]
+fn an_error_at_each_operation_of_creation() {
+    let mut kinds = BTreeSet::new();
+    for before in before_creation() {
+        for k in 1.. {
+            let mut over = false;
+            for part in PARTS {
+                let mut disk = before.clone();
+                disk.process().plan_error(k, Planned { tag: 0, part });
+                let result = create(&mut disk, &identity());
+                let Some(failed) = disk.process().failed() else {
+                    over = true;
+                    break;
+                };
+                kinds.insert(format!("{:?}", failed.kind));
+                assert!(!failed.after.files, "{:?}: tried again", failed.kind);
+                let error = result.unwrap_err();
+                assert_eq!(error.exit_code(), Some(21), "{error:?}");
+                let advised = error.message("node").contains("Delete the folder");
+                assert_eq!(advised, is_folder_sync(failed.kind), "{:?}", failed.kind);
+            }
+            if over {
+                break;
+            }
+        }
+    }
+    let every = [
+        "Create",
+        "Delete",
+        "MakeFolder",
+        "Sync",
+        "SyncFolder",
+        "SyncParent",
+        "Write",
+    ];
+    assert_eq!(kinds.into_iter().collect::<Vec<_>>(), every);
+}
+
+/// After any error the process ends, the message is followed, and what comes out survives every
+/// power failure.
+#[test]
+fn the_advice_leads_to_a_node_that_survives() {
+    for before in before_creation() {
+        // How many operations a creation has on this folder.
+        let mut noted = Noted::new(before.clone());
+        create(&mut noted, &identity()).unwrap();
+        let count = noted.operations.len() as u64;
+        // The errors after which creating again is refused: the node is there.
+        let mut already = Vec::new();
+        for k in 1..=count {
+            for part in PARTS {
+                let mut disk = before.clone();
+                disk.process().plan_error(k, Planned { tag: 0, part });
+                let error = create(&mut disk, &identity()).unwrap_err();
+                disk.kill();
+                if matches!(error, CreateError::NotDurable(_)) {
+                    // The folder is deleted.
+                    disk = Disk::new(Rules::Posix);
+                }
+                match create(&mut disk, &identity()) {
+                    Ok(_) => {}
+                    // The created record can be read. A start writes it again (rule K3).
+                    Err(CreateError::Used { .. }) => {
+                        already.push((k, part));
+                        disk = open(disk, large()).into_files();
+                    }
+                    Err(other) => panic!("operation {k}, part {part}: {other:?}"),
+                }
+                for seed in 0..FAILURES {
+                    let mut failed = disk.clone();
+                    power_failure(&mut failed, seed);
+                    let found = next_start(&failed);
+                    assert_eq!(found, "starts", "operation {k}, part {part}, seed {seed}");
+                }
+            }
+        }
+        // Only the write of the created record, done in full, and its sync.
+        let expected = [
+            (count - 1, u64::MAX),
+            (count, 0),
+            (count, HALF),
+            (count, u64::MAX),
+        ];
+        assert_eq!(already, expected);
     }
 }

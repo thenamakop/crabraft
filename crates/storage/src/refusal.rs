@@ -252,3 +252,33 @@ pub enum CreateError {
     #[error(transparent)]
     NotDurable(StorageFailed),
 }
+
+impl CreateError {
+    /// The exit code of the create command, `None` for a wrong member list.
+    // TODO: Phase 7 gives a wrong member list the code of other configuration errors.
+    #[must_use]
+    pub fn exit_code(&self) -> Option<u8> {
+        match self {
+            Self::Members(_) => None,
+            Self::InUse | Self::Used { .. } => Some(20),
+            Self::Failed(failed) | Self::NotDurable(failed) => Some(failed.exit_code()),
+        }
+    }
+
+    /// What the create command prints. Only it ever advises deleting a folder.
+    #[must_use]
+    pub fn message(&self, folder: &str) -> String {
+        match self {
+            Self::Members(error) => error.to_string(),
+            Self::InUse => format!("another process is using {folder}"),
+            Self::Used { found } => {
+                format!("{folder} already holds data: {found}. Nothing was changed")
+            }
+            Self::Failed(failed) => failed.to_string(),
+            Self::NotDurable(_) => format!(
+                "couldn't make {folder} durable. Delete the folder, then run the create command \
+                 again"
+            ),
+        }
+    }
+}

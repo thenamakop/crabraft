@@ -361,6 +361,8 @@ impl Files for Disk {
     fn make_folder(&mut self) -> Result<(), FileError> {
         let turn = self.count(Operation::MakeFolder)?;
         if self.folder.now() {
+            // A planned error still fails: a creation takes `AlreadyExists` for success.
+            finish(turn)?;
             return Err(exists_already());
         }
         if creates(turn) {

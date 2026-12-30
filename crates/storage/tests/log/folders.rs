@@ -361,6 +361,9 @@ pub fn refuses(test: &str, folder: &Folder, code: &str, line: &str) -> Refusal {
     for refusal in [&simulated, &real] {
         assert_eq!(refusal.first_line("node"), line);
         assert_eq!(refusal.exit_code(), 20);
+        // Only the create command ever advises that (Raft design 13.8).
+        let report = refusal.report("node").to_lowercase();
+        assert!(!report.contains("delete the folder"), "{report}");
     }
     assert_eq!(simulated, real);
     simulated
