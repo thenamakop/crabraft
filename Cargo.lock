@@ -105,6 +105,7 @@ name = "crabraft-storage"
 version = "0.1.0"
 dependencies = [
  "crabraft-core",
+ "rand_chacha",
  "thiserror",
 ]
 

@@ -110,6 +110,7 @@ impl Process {
     }
 
     /// The first file operation from the `k`-th on fails, `k` at least 1. The process lives.
+    /// Every plan fires, and [`Process::failed`] keeps the first error.
     pub fn plan_error(&mut self, k: u64, planned: Planned) {
         let at = self.operations.saturating_add(k);
         self.errors.insert(at, planned);
@@ -138,12 +139,11 @@ impl Process {
         }
         let file = !matches!(kind, Operation::Message | Operation::Answer);
         if file
-            && self.failed.is_none()
             && let Some((&at, &planned)) = self.errors.first_key_value()
             && at <= self.operations
         {
             self.errors.remove(&at);
-            self.failed = Some(Failed {
+            self.failed.get_or_insert(Failed {
                 tag: planned.tag,
                 operation: self.operations,
                 kind,
@@ -253,6 +253,17 @@ mod tests {
         assert_eq!(process.failed(), Some(failed));
         assert_eq!(process.crashed(), None);
         assert_eq!(process.operate(Operation::Write), Turn::Run);
+    }
+
+    #[test]
+    fn every_planned_error_fires_and_the_first_is_kept() {
+        let mut process = Process::default();
+        process.plan_error(1, planned(5, false));
+        assert_eq!(process.operate(Operation::Write), Turn::Fail(0));
+        process.plan_error(1, planned(6, false));
+        assert_eq!(process.operate(Operation::Sync), Turn::Fail(0));
+        let failed = process.failed().unwrap();
+        assert_eq!((failed.tag, failed.after.files), (5, true));
     }
 
     #[test]

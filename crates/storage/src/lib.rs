@@ -17,6 +17,7 @@
 )]
 #![cfg_attr(test, allow(clippy::disallowed_macros))]
 
+pub mod disk;
 mod files;
 mod mem;
 mod process;

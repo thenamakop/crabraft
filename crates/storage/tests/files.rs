@@ -11,6 +11,7 @@ use std::fmt::Debug;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crabraft_storage::disk::{Disk, Rules};
 use crabraft_storage::{FileError, FileErrorKind, Files, FolderSync, LOCK, RealFiles};
 
 use FileErrorKind::{AlreadyExists, LockHeld, NotFound};
@@ -128,6 +129,18 @@ fn real_files_follow_the_list() {
             second = None;
             Ok(())
         }
+    });
+}
+
+#[test]
+fn the_simulated_disk_follows_the_list() {
+    let rules = if cfg!(windows) {
+        Rules::Windows
+    } else {
+        Rules::Posix
+    };
+    list_of_steps(&mut Disk::new(rules), |disk, what| {
+        disk.rival(matches!(what, Other::Locks))
     });
 }
 
