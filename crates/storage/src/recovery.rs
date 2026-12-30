@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use crabraft_core::{NodeId, Restored, SnapshotMeta};
+use crabraft_core::{LogIndex, NodeId, Restored, SnapshotMeta, Term};
 
 use crate::files::{FileError, FileErrorKind, Files, LOCK, Listed};
 use crate::format::{Broken, Content, Frame, Header, SnapshotRef, Undecodable, content, frame};
@@ -34,6 +34,23 @@ pub struct Identity {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
     pub restored: Restored,
+    pub(crate) tip: Tip,
+}
+
+/// The end of the log, for the writer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Tip {
+    /// The segment that is written, and where its last valid record ends.
+    pub segment: u64,
+    pub end: u64,
+    /// The number of the last record.
+    pub number: u64,
+    /// Whether this segment holds a record with entries or a snapshot.
+    pub holds_data: bool,
+    pub snapshot: Option<SnapshotRef>,
+    pub last: (LogIndex, Term),
+    /// There is a broken tail or a leftover segment.
+    pub needs_repair: bool,
 }
 
 pub(crate) fn segment_name(segment: u64) -> String {
@@ -122,6 +139,8 @@ struct Reading<'a> {
     first: u64,
     /// Nothing but `LOCK` and a segment 1 that is too short to hold a vote.
     unfinished: bool,
+    /// Whether the segment that is read holds a record with entries or a snapshot.
+    holds_data: bool,
 }
 
 impl Reading<'_> {
@@ -173,6 +192,7 @@ impl Reading<'_> {
     /// link, and where its last valid record ends.
     fn segment(&mut self, segment: u64, file: &[u8]) -> Result<(bool, u64), Refusal> {
         let mut at = 0;
+        self.holds_data = false;
         loop {
             let required = at == 0 || (segment == 1 && at == HEADER_LEN);
             if at == wide(file.len()) && !required {
@@ -253,6 +273,7 @@ impl Reading<'_> {
         }
 
         let linked = matches!(content, Content::Link { .. });
+        self.holds_data |= matches!(content, Content::Entries(_) | Content::Snapshot { .. });
         let mut snapshot = None;
         let body = match content {
             Content::Header(header) => {
@@ -396,7 +417,13 @@ impl Reading<'_> {
     }
 
     /// Points 6 and 9: no entry is missing, and the snapshot file is there.
-    fn finish(self, files: &impl Files) -> Result<Found, Refusal> {
+    fn finish(
+        self,
+        files: &impl Files,
+        segment: u64,
+        end: u64,
+        needs_repair: bool,
+    ) -> Result<Found, Refusal> {
         if self.state.has_hole() {
             let segment = self.first.saturating_sub(1);
             let expected = format!(
@@ -430,8 +457,20 @@ impl Reading<'_> {
                 return Err(damaged(found));
             }
         }
+        // Without a hole, the term of the last index is known.
+        let (index, term) = self.state.last();
+        let tip = Tip {
+            segment,
+            end,
+            number: self.number.unwrap_or_default(),
+            holds_data: self.holds_data,
+            snapshot: self.snapshot,
+            last: (index, term.unwrap_or_default()),
+            needs_repair,
+        };
         Ok(Found {
             restored: self.state.restored,
+            tip,
         })
     }
 
@@ -462,6 +501,7 @@ pub fn recover(files: &impl Files, identity: &Identity) -> Result<Found, Refusal
         number: None,
         first: 1,
         unfinished: false,
+        holds_data: false,
     };
     let no_data = |reading: &Reading<'_>, found: &str| {
         reading.refuse(Reason::NoData, String::new(), None, "a node's log", found)
@@ -492,15 +532,16 @@ pub fn recover(files: &impl Files, identity: &Identity) -> Result<Found, Refusal
 
     let mut segment = first;
     let mut file = reading.read(files, segment)?;
-    loop {
+    let (end, needs_repair) = loop {
         let (linked, end) = reading.segment(segment, &file)?;
         let next = segment.checked_add(1).filter(|&next| next <= highest);
         match (linked, next) {
-            (false, None) => break,
+            // Bytes behind the last record are a broken tail.
+            (false, None) => break (end, wide(file.len()) > end),
             (false, Some(next)) => {
                 let file = reading.read(files, next)?;
                 reading.leftover(next, end, highest, &file)?;
-                break;
+                break (end, true);
             }
             (true, None) => {
                 let missing = segment.saturating_add(1);
@@ -512,8 +553,8 @@ pub fn recover(files: &impl Files, identity: &Identity) -> Result<Found, Refusal
                 segment = next;
             }
         }
-    }
-    reading.finish(files)
+    };
+    reading.finish(files, segment, end, needs_repair)
 }
 
 /// The lock, then step one (rule K10). The log is read without a lock only if `LOCK` is

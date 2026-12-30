@@ -202,6 +202,18 @@ pub enum Cause {
     Overflow,
 }
 
+/// Why a node doesn't start.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum OpenError {
+    /// Nothing was changed.
+    #[error("the node can't start: {0:?}")]
+    Refused(Box<Refusal>),
+    /// The log ends in a way that a restart has to repair first.
+    // TODO: goes when step two of recovery exists.
+    #[error("the end of the log has to be repaired")]
+    Unrepaired,
+}
+
 /// Storage failed. The node stops, and nothing is tried again (rule K2).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("storage failed at {file}: {cause:?}")]
