@@ -706,7 +706,7 @@ One folder belongs to one node. It holds:
 | --- | --- |
 | `LOCK` | Empty. A running node holds an exclusive lock on it (K10) |
 | `segment-<id>.wal` | A part of the log. Ids start at 1 and go up by 1. Written as 16 hex digits, so names sort in order |
-| `snapshot-<number>.snap` | A snapshot, taken here or received. The number is one above the highest in the folder. A file is always created new, never overwritten |
+| `snapshot-<number>.snap` | A snapshot, taken here or received. The number is one above the highest in the folder. A file is always created new, never overwritten. The number is written as 16 hex digits too. |
 
 Term and vote are in the log, not in a file of their own. One sync then covers the vote and the entries, in one order, and no rename is needed.
 
@@ -817,6 +817,8 @@ Nothing is changed in this step (K11). Every "refuse" names a reason from sectio
 1. **Folder and lock.** The folder is missing or empty: refuse (F1). `LOCK` is missing: refuse in any case, and read on only to choose the reason: F2 if the log is complete, otherwise the reason that the log gives. The lock is held: refuse (F3).
 2. **Choose the segments.** Take the highest id and go down while the ids are continuous. Segments below a gap are leftovers of a deletion, and step two deletes them. Point 6 finds out if one of them was still needed.
 3. **Read the records in order.** A record is *valid* if its length is allowed and fits in the file, its checksum is right, and segment id, position and sequence number are the expected ones. Two headers are judged **without** their sequence number: the first header that is read, whose number is taken as given, and the header of k+1 behind a segment without a valid link, whose number point 5 judges. Everything else is *broken*, including a record with a right checksum but a wrong segment id, position or sequence number: after a power failure, a new file may show old blocks of a deleted one. A valid record that can't be decoded is never the result of a crash: refuse (F9).
+
+   **A valid link ends its segment.** Bytes behind it are ignored: the search of point 4 isn't run for them, and step two leaves them alone. They can be the rest of an old tail whose cut was never synced. Nothing behind a link was ever promised, because the header of the next segment must have the number after the link.
 4. **At a broken record.** The search isn't run for a header, or for the created record of segment 1: points 5 and 7 decide. For every other broken record, in any segment, look at every later offset of the same file for a record with this segment id, the matching position, a sequence number that is at least the expected one, an allowed length and a right checksum. A link counts too. If there is one, refuse (F8): valid data follows the damage, so this isn't an unfinished write. If there is none, the rest of the segment is a broken tail. In the highest segment, step two cuts it. In an earlier segment, point 5 decides.
 5. **At the end of segment k, when k ends with a valid link or k+1 exists.** The table is used only after the search in point 4 has found nothing. Without a link, only the header of k+1 is looked at:
 
@@ -837,7 +839,11 @@ Nothing is changed in this step (K11). Every "refuse" names a reason from sectio
    - an entry's term is below the term of the entry before it, or above the record's term;
    - a record's term goes down;
    - the vote changes or disappears within one term (from none to a vote is allowed);
-   - a header disagrees with what the records before it gave.
+   - a header disagrees with what the records before it gave;
+   - a record of type *created* or *header* stands where none belongs, or a link names another segment than the next one. Points 5 and 7 come first where they apply;
+   - the entries of one record don't have consecutive indexes;
+   - an entry has index 0, or an index at or below the snapshot position;
+   - a compact record has an index above the last index, or the snapshot position goes down.
 
    *When reading starts above segment 1,* the first header gives the starting state: term, vote, snapshot reference, last index L and its term. The entries between the snapshot index and L aren't there, because their segments were deleted. During the replay, the log may have this hole:
    - An entry's term is compared with the entry before it only if the term of that one is known: it is present, it is the snapshot position, or it is entry L of the first header and hasn't been replaced.
@@ -948,7 +954,7 @@ Every refusal prints: the reason, the file, the byte offset, the record number, 
 | A log of another version of this program | F5 |
 | A file of another program under the name of a segment: it has no valid checksum | F4 for segment 1. For a later one: F7 if the segment before it ends with a link, otherwise F8. *Exception:* at most 202 bytes after a segment without a link look like an interrupted rollover. The file is removed and the node starts, without losing anything of its own |
 | A folder copied from another node, or an edited member list | F6 |
-| A segment was deleted by hand. On Windows, a power failure during rollover can lose the directory entry of a new segment | F7 |
+| A segment that the log still needs was deleted by hand. On Windows, a power failure during rollover can lose the directory entry of a new segment | F7 |
 | Damage to a synced record that isn't the last one, except a segment header or the created record | F8 |
 | Damage to the header of a later segment that is in use | F7 |
 | A segment was renamed or copied within the folder: its header names another segment | As the row above |
