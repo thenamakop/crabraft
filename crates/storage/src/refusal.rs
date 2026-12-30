@@ -244,7 +244,8 @@ pub enum CreateError {
     /// The folder may have held a vote (rule N3). Nothing was changed.
     #[error("the folder already holds data: {found}")]
     Used { found: String },
-    /// An operation failed. Creating again is allowed.
+    /// An operation failed. Creating again is safe: it is refused only if the created record
+    /// can be read.
     #[error(transparent)]
     Failed(#[from] StorageFailed),
     /// A sync of the folder or of its parent failed. The folder has to be deleted before

@@ -218,6 +218,8 @@ pub(crate) struct Noted {
     pub(crate) operations: Vec<(Operation, String)>,
     /// A complete creation that another process finishes before the lock is taken.
     pub(crate) rival: Option<Folder>,
+    /// Another process makes `LOCK` and takes it just before it is created here.
+    pub(crate) rival_locks_first: bool,
 }
 
 impl Noted {
@@ -226,6 +228,7 @@ impl Noted {
             disk,
             operations: Vec::new(),
             rival: None,
+            rival_locks_first: false,
         }
     }
 
@@ -242,6 +245,10 @@ impl Files for Noted {
 
     fn create(&mut self, name: &str) -> Result<(), FileError> {
         self.note(Operation::Create, name);
+        if name == LOCK && std::mem::take(&mut self.rival_locks_first) {
+            self.disk.create(name)?;
+            self.disk.rival(true)?;
+        }
         self.disk.create(name)
     }
 

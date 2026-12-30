@@ -42,7 +42,11 @@ pub fn create(files: &mut impl Files, identity: &Identity) -> Result<u32, Create
         result => done(result, Operation::MakeFolder, "")?,
     }
     if !found.iter().any(|name| name == LOCK) {
-        done(files.create(LOCK), Operation::Create, LOCK)?;
+        match files.create(LOCK) {
+            // Another creation made it since the look: the lock below decides.
+            Err(error) if error.kind == FileErrorKind::AlreadyExists => {}
+            result => done(result, Operation::Create, LOCK)?,
+        }
     }
     files.lock().map_err(|error| match error.kind {
         FileErrorKind::LockHeld => CreateError::InUse,

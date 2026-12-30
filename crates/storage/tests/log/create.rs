@@ -407,6 +407,13 @@ fn creation_is_refused_while_another_process_holds_the_lock() {
     assert_eq!(on_files(&path), before);
 }
 
+#[test]
+fn a_lock_that_was_made_meanwhile_is_a_folder_in_use() {
+    let mut noted = Noted::new(Disk::new(Rules::Posix));
+    noted.rival_locks_first = true;
+    assert_eq!(create(&mut noted, &identity()), Err(CreateError::InUse));
+}
+
 /// Another creation finishes between the first look at the folder and the lock.
 #[test]
 fn the_folder_is_looked_at_again_under_the_lock() {
