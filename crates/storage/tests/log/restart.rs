@@ -5,7 +5,8 @@ use crabraft_core::Restored;
 use crabraft_storage::disk::{Disk, Rules};
 use crabraft_storage::format::{Content, MOST_ENTRY_BYTES};
 use crabraft_storage::{
-    FileError, Files, FolderSync, LOCK, Listed, Log, OpenError, Operation, Planned, StorageFailed,
+    FileError, Files, FolderSync, LOCK, Listed, Log, OpenError, Operation, Planned, RealFiles,
+    StorageFailed,
 };
 
 use crate::folders::{Folder, command, entry, identity, on_disk, segment, state};
@@ -449,6 +450,28 @@ fn a_failure_in_step_5_is_only_reported() {
         // The log works.
         assert_eq!(log.store(state(2, None), &[]), Ok(0));
     }
+}
+
+#[test]
+fn only_the_names_that_a_node_writes_are_unused_snapshots() {
+    // No two of these differ only in case, so a Windows folder holds all of them.
+    let look_alikes = ["snapshot-000000000000000A.snap", "snapshot-1.snap"];
+    let mut folder = base();
+    for name in look_alikes.into_iter().chain([UNUSED]) {
+        folder.files.insert(name.to_owned(), vec![1; 4]);
+    }
+    let names = |listed: Vec<Listed>| -> Vec<String> {
+        listed.into_iter().map(|file| file.name).collect()
+    };
+    let mut expected = vec![LOCK.to_owned(), segment(1)];
+    expected.extend(look_alikes.map(str::to_owned));
+    expected.sort();
+    let disk = open(folder.disk(), large()).into_files();
+    assert_eq!(names(disk.list().unwrap()), expected);
+    let path = folder.real("look_alikes");
+    let log = Log::open(RealFiles::new(&path), &identity(), large());
+    drop(log.map_err(|(error, _)| error).unwrap());
+    assert_eq!(names(RealFiles::new(&path).list().unwrap()), expected);
 }
 
 /// Segment 1 is full, and segment 2 is left by a rollover, with a valid header. With the

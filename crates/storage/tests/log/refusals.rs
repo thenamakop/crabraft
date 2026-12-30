@@ -609,6 +609,27 @@ fn install(index: u64, term: u64) -> Content {
     }
 }
 
+/// Only a compact record is compared with our log: an installed snapshot replaces it.
+#[test]
+fn an_installed_snapshot_may_have_another_term_than_our_entry() {
+    // Our entry 3 has term 1, the snapshot at index 3 has term 2.
+    let with = |content: &Content| {
+        let mut folder = Folder::six();
+        folder.put(1, state(2, Some(3)), content);
+        folder
+            .files
+            .insert(SNAPSHOT.to_owned(), SNAPSHOT_BYTES.to_vec());
+        folder
+    };
+    let folder = with(&install(3, 2));
+    let restored = starts(&folder);
+    assert_eq!(restored, folder.restored());
+    assert_eq!(restored.snapshot.term, Term(2));
+    assert_eq!(restored.entries, []);
+    let line = contradicts(7, COMPACT_TERM);
+    refuses("f10_not_installed", &with(&compact(3)), "F10", &line);
+}
+
 #[test]
 fn f10_a_compact_record_with_another_term() {
     let mut folder = Folder::new();
