@@ -6,14 +6,14 @@ use std::path::Path;
 
 use crabraft_core::{LogIndex, NodeId, Term};
 use crabraft_storage::disk::{Disk, Rules};
-use crabraft_storage::format::{Content, Header};
+use crabraft_storage::format::{Content, Header, SnapshotRef};
 use crabraft_storage::{
     Cause, Files, LOCK, Planned, RealFiles, Refusal, SnapshotKind, StorageFailed, decide,
 };
 
 use crate::folders::{
-    Folder, SNAPSHOT, decide_on_files, decide_unchanged, empty, entries, identity, on_files,
-    outcome, reference, refuses, segment, starts, state,
+    Folder, SNAPSHOT, SNAPSHOT_BYTES, decide_on_files, decide_unchanged, empty, entries, identity,
+    on_files, outcome, reference, refuses, segment, starts, state,
 };
 
 const F1: &str = "no data in node. If the create command never reported success for this node, \
@@ -542,4 +542,60 @@ fn a_report_has_every_part() {
          node id with an empty or copied folder\n"
     );
     assert_eq!(refusal.report("node"), expected);
+}
+
+#[test]
+fn f11_only_the_length_differs() {
+    let mut folder = Folder::six();
+    let longer = SnapshotRef {
+        len: reference(3, 1).len + 1,
+        ..reference(3, 1)
+    };
+    let content = Content::Snapshot {
+        kind: SnapshotKind::Compact,
+        file: longer,
+    };
+    folder.put(1, folder.hard_state(), &content);
+    folder
+        .files
+        .insert(SNAPSHOT.to_owned(), SNAPSHOT_BYTES.to_vec());
+    refuses("f11_only_length", &folder, "F11", NO_SNAPSHOT);
+}
+
+/// Records 1 to 6, and these bytes as segment 2 without a link to it.
+fn leftover_of(content: &Content, number: u64) -> Folder {
+    let mut folder = Folder::six();
+    let bytes = folder.record(2, number, folder.hard_state(), content);
+    folder.files.insert(segment(2), bytes);
+    folder
+}
+
+#[test]
+fn f9_a_leftover_header_of_another_format() {
+    let header = Content::Header(Folder::six().header_content());
+    let mut folder = leftover_of(&header, 8);
+    folder.reseal(2, 0, |record| record[58] = 2);
+    refuses("f9_leftover", &folder, "F9", &unknown(8));
+}
+
+#[test]
+fn f10_a_leftover_that_is_no_header() {
+    let folder = leftover_of(&Content::Link { next: 3 }, 7);
+    refuses("f10_leftover", &folder, "F10", &contradicts(7, PLACE));
+}
+
+#[test]
+fn f9_a_later_header_of_another_format() {
+    let mut folder = Folder::six();
+    folder.roll(1);
+    folder.reseal(2, 0, |record| record[58] = 2);
+    refuses("f9_later_header", &folder, "F9", &unknown(8));
+}
+
+#[test]
+fn f4_a_segment_with_the_id_0_is_none() {
+    let mut folder = Folder::default();
+    folder.files.insert(LOCK.to_owned(), Vec::new());
+    folder.files.insert(segment(0), Vec::new());
+    refuses("f4_id_0", &folder, "F4", DAMAGED_START);
 }

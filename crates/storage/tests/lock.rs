@@ -1,4 +1,8 @@
 //! The lock on the folder of a node, on real files (rule K10).
+//!
+//! One test here starts a second process, and a process that is being started has a copy of
+//! every open file for a moment. So no other test in this program may hold a lock: its lock
+//! would not end when it drops the file.
 
 #![expect(
     clippy::disallowed_macros,
@@ -92,17 +96,4 @@ fn taking_the_lock_never_creates_the_file() {
     files.make_folder().unwrap();
     assert_eq!(taken(&mut files), Err(FileErrorKind::NotFound));
     assert_eq!(files.list(), Ok(Vec::new()));
-}
-
-#[test]
-fn the_lock_ends_when_the_object_is_dropped() {
-    let folder = folder("the_lock_ends_when_the_object_is_dropped");
-    let mut first = RealFiles::new(&folder);
-    first.make_folder().unwrap();
-    first.create(LOCK).unwrap();
-    assert_eq!(taken(&mut first), Ok(()));
-    let mut second = RealFiles::new(&folder);
-    assert_eq!(taken(&mut second), Err(FileErrorKind::LockHeld));
-    drop(first);
-    assert_eq!(taken(&mut second), Ok(()));
 }

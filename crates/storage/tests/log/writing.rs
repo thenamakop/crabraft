@@ -12,7 +12,7 @@ use crabraft_storage::{
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::{Rng, SeedableRng};
 
-use crate::folders::{Folder, command, entry, identity, on_disk, segment, state};
+use crate::folders::{Folder, command, entry, identity, on_disk, reference, segment, state};
 
 const HALF: u64 = 1 << 63;
 /// Nothing of an operation is done, one half of it, all of it.
@@ -581,4 +581,29 @@ fn the_link_and_the_header_repeat_the_last_synced_record() {
         assert_eq!((header.last_index, header.last_term), (index, term));
         assert_eq!(header.snapshot, None);
     }
+}
+
+#[test]
+fn a_new_header_carries_the_snapshot_reference() {
+    let mut folder = base();
+    folder.compact(1, 2, 1);
+    let mut log = open(folder.disk(), small());
+    assert_eq!(log.store(state(2, Some(3)), &[entry(3, 2)]), Ok(1));
+    let disk = log.into_files();
+    let (_, header) = records(&disk, 2).remove(0);
+    let Content::Header(header) = header else {
+        panic!("no header");
+    };
+    assert_eq!(header.snapshot, Some(reference(2, 1)));
+    let found = recovered(&disk).unwrap();
+    assert_eq!(found.snapshot.index, LogIndex(2));
+    assert_eq!(found.entries, [entry(3, 2)]);
+}
+
+#[test]
+fn a_segment_of_exactly_segment_bytes_is_full() {
+    let length = base().len(1) as u64;
+    let mut log = open(base().disk(), settings(length, MOST_ENTRY_BYTES));
+    assert_eq!(log.store(state(2, Some(3)), &[entry(3, 2)]), Ok(1));
+    assert_eq!(segments(&log.into_files()), [1, 2].map(segment));
 }

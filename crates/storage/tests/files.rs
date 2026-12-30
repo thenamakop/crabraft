@@ -33,6 +33,10 @@ fn folder(test: &str) -> PathBuf {
     parent.join("node")
 }
 
+fn taken(files: &mut RealFiles) -> Result<(), FileErrorKind> {
+    files.lock().map_err(|error| error.kind)
+}
+
 fn names(files: &impl Files) -> Vec<(String, u64)> {
     let listed = files.list().unwrap().into_iter();
     listed.map(|file| (file.name, file.len)).collect()
@@ -164,4 +168,17 @@ fn a_folder_inside_the_folder_has_length_0() {
     files.make_folder().unwrap();
     fs::create_dir(folder.join("inner")).unwrap();
     assert_eq!(names(&files), named(&[("inner", 0)]));
+}
+
+#[test]
+fn the_lock_ends_when_the_object_is_dropped() {
+    let folder = folder("the_lock_ends_when_the_object_is_dropped");
+    let mut first = RealFiles::new(&folder);
+    first.make_folder().unwrap();
+    first.create(LOCK).unwrap();
+    assert_eq!(taken(&mut first), Ok(()));
+    let mut second = RealFiles::new(&folder);
+    assert_eq!(taken(&mut second), Err(FileErrorKind::LockHeld));
+    drop(first);
+    assert_eq!(taken(&mut second), Ok(()));
 }

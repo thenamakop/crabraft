@@ -1,9 +1,9 @@
 //! The table of the end of a segment (Raft design 13.6, point 5), and the examples of the
 //! design.
 
-use crabraft_core::{LogIndex, SnapshotMeta, Term};
-use crabraft_storage::SnapshotKind;
+use crabraft_core::{LogIndex, Restored, SnapshotMeta, Term};
 use crabraft_storage::format::{Content, frame};
+use crabraft_storage::{LOCK, SnapshotKind};
 
 use crate::folders::{
     Folder, SNAPSHOT, SNAPSHOT_BYTES, command, entries, entry, reference, refuses, segment, starts,
@@ -231,4 +231,61 @@ fn the_example_of_13_6_starts() {
         (restored.snapshot, restored.entries),
         (snapshot, Vec::new())
     );
+}
+
+/// Only segment 3 is left. Its header says that the entries up to `last` were stored before.
+fn above_a_deletion(term: u64, last: (u64, u64)) -> Folder {
+    let mut folder = Folder::default();
+    folder.files.insert(LOCK.to_owned(), Vec::new());
+    folder.number = 56;
+    let mut header = folder.header_content();
+    header.last_index = LogIndex(last.0);
+    header.last_term = Term(last.1);
+    folder.put(3, state(term, None), &Content::Header(header));
+    folder
+}
+
+fn restored(term: u64, snapshot: (u64, u64), entries: Vec<crabraft_core::Entry>) -> Restored {
+    Restored {
+        term: Term(term),
+        vote: None,
+        snapshot: SnapshotMeta {
+            index: LogIndex(snapshot.0),
+            term: Term(snapshot.1),
+        },
+        entries,
+    }
+}
+
+#[test]
+fn a_replaced_entry_takes_the_old_term_with_it() {
+    // Entry 5 had term 3. It is replaced twice, the second time with a term below that.
+    let mut folder = above_a_deletion(3, (5, 3));
+    folder.put(3, state(4, None), &entries(&[(5, 4)]));
+    folder.put(3, state(4, None), &entries(&[(5, 2)]));
+    folder.compact(3, 4, 2);
+    assert_eq!(starts(&folder), restored(4, (4, 2), vec![entry(5, 2)]));
+}
+
+#[test]
+fn an_installed_snapshot_covers_a_hole_that_ends_above_it() {
+    let mut folder = above_a_deletion(3, (10, 3));
+    let content = Content::Snapshot {
+        kind: SnapshotKind::Install,
+        file: reference(5, 2),
+    };
+    folder.put(3, state(3, None), &content);
+    folder
+        .files
+        .insert(SNAPSHOT.to_owned(), SNAPSHOT_BYTES.to_vec());
+    assert_eq!(starts(&folder), restored(3, (5, 2), Vec::new()));
+}
+
+#[test]
+fn only_the_names_that_a_node_writes_are_segments() {
+    let mut folder = Folder::six();
+    folder
+        .files
+        .insert("segment-000000000000000A.wal".to_owned(), Vec::new());
+    assert_eq!(starts(&folder), Folder::six().restored());
 }
