@@ -12,7 +12,9 @@ use crabraft_storage::{
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::{Rng, SeedableRng};
 
-use crate::folders::{Folder, command, entry, identity, on_disk, reference, segment, state};
+use crate::folders::{
+    Folder, agrees_with_creation, command, entry, identity, on_disk, reference, segment, state,
+};
 
 pub(crate) const HALF: u64 = 1 << 63;
 /// Nothing of an operation is done, one half of it, all of it.
@@ -126,7 +128,11 @@ fn fail_at(settings: LogSettings, ready: &Ready, kind: Operation, nth: u32, part
 }
 
 pub(crate) fn recovered(disk: &Disk) -> Result<Restored, Refusal> {
-    recover(disk, &identity()).map(|found| found.restored)
+    let result = recover(disk, &identity()).map(|found| found.restored);
+    if let Err(refusal) = &result {
+        agrees_with_creation(disk, refusal);
+    }
+    result
 }
 
 pub(crate) fn power_failure(disk: &mut Disk, seed: u64) {

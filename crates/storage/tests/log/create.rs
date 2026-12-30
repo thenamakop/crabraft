@@ -10,7 +10,9 @@ use crabraft_storage::{
     decide, fingerprint,
 };
 
-use crate::folders::{Folder, empty, identity, on_disk, on_files, segment};
+use crate::folders::{
+    Folder, agrees_with_creation, empty, identity, on_disk, on_files, refuses, segment,
+};
 use crate::restart::Noted;
 use crate::writing::{FAILURES, HALF, PARTS, large, open, power_failure};
 
@@ -36,7 +38,10 @@ fn next_start(disk: &Disk) -> &'static str {
             assert_eq!(found.restored, Restored::default());
             "starts"
         }
-        Err(refusal) => refusal.reason.code(),
+        Err(refusal) => {
+            agrees_with_creation(disk, &refusal);
+            refusal.reason.code()
+        }
     }
 }
 
@@ -363,6 +368,20 @@ fn segment_1_may_be_made_again_only_up_to_252_bytes_without_a_created_record() {
     folder.damage(1, HEADER);
     let created = format!("a created record in {}", segment(1));
     assert_eq!(refused("used_created", &folder), used(&created));
+}
+
+#[test]
+fn a_new_node_with_a_damaged_header_is_not_told_to_run_creation_again() {
+    let mut folder = Folder::new();
+    folder.damage(1, HEADER);
+    let refusal = refuses(
+        "damaged_new",
+        &folder,
+        "F4",
+        "the start of segment 1 is damaged or isn't a crabraft log. This node may have been \
+         used, so it can't be created again",
+    );
+    assert_eq!(refusal.offset, Some(0));
 }
 
 #[test]

@@ -13,7 +13,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::test_runner::{Config as RunnerConfig, RngAlgorithm, TestRng, TestRunner};
 
-use crate::folders::{Folder, entries, identity, on_disk, segment, state};
+use crate::folders::{Folder, agrees_with_creation, entries, identity, on_disk, segment, state};
 
 /// A log, and the numbers of its records that a sync has covered.
 struct State {
@@ -119,7 +119,12 @@ fn word(folder: &Folder, result: &Result<Restored, Refusal>) -> String {
 }
 
 fn decided(folder: &Folder) -> Result<Restored, Refusal> {
-    recover(&folder.disk(), &identity()).map(|found| found.restored)
+    let disk = folder.disk();
+    let result = recover(&disk, &identity()).map(|found| found.restored);
+    if let Err(refusal) = &result {
+        agrees_with_creation(&disk, refusal);
+    }
+    result
 }
 
 /// What the design demands for the damage of record `number` (13.6, derived by hand).
@@ -279,6 +284,9 @@ fn run(
     let before = on_disk(&disk);
     let result = recover(&disk, &identity()).map(|found| found.restored);
     prop_assert_eq!(on_disk(&disk), before, "bytes changed");
+    if let Err(refusal) = &result {
+        agrees_with_creation(&disk, refusal);
+    }
     match result {
         Ok(restored) => {
             count("started");

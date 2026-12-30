@@ -2,7 +2,7 @@
 
 use crabraft_core::{HardState, LogIndex, NodeId, Term, check_members};
 
-use crate::files::{FileErrorKind, Files, LOCK};
+use crate::files::{FileError, FileErrorKind, Files, LOCK, Listed};
 use crate::format::{Content, Header, Place, VERSION, content, encode, frame};
 use crate::log::{done, failed};
 use crate::process::Operation;
@@ -114,26 +114,31 @@ fn may_create(files: &impl Files) -> Result<Vec<String>, CreateError> {
         Err(error) if error.kind == FileErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(failed("", Cause::Read(error)).into()),
     };
+    match why_used(files, &listed) {
+        Ok(None) => Ok(listed.into_iter().map(|file| file.name).collect()),
+        Ok(Some(found)) => Err(CreateError::Used { found }),
+        Err(error) => Err(failed(&segment_name(1), Cause::Read(error)).into()),
+    }
+}
+
+/// What in a folder with these files speaks against rule N3, `None` if nothing does. The
+/// create command asks it, and so does the start for the message of F4, so that the two can't
+/// differ. Segment 1 is read only if nothing else speaks against it.
+pub(crate) fn why_used(files: &impl Files, listed: &[Listed]) -> Result<Option<String>, FileError> {
     let segment = segment_name(1);
-    let used = |found: String| Err(CreateError::Used { found });
-    for file in &listed {
-        if file.name != LOCK && file.name != segment {
-            return used(file.name.clone());
-        }
+    let mut others = listed.iter();
+    if let Some(file) = others.find(|file| file.name != LOCK && file.name != segment) {
+        return Ok(Some(file.name.clone()));
     }
-    if let Some(file) = listed.iter().find(|file| file.name == segment) {
-        if file.len > NEW_LOG_LEN {
-            return used(format!("{segment} with {} bytes", file.len));
-        }
-        let bytes = files
-            .read(&segment)
-            .map_err(|error| failed(&segment, Cause::Read(error)))?;
-        // Neither the header nor the number is asked.
-        let created = frame(&bytes, HEADER_LEN, 1, None)
-            .is_ok_and(|found| matches!(content(&found), Ok((_, Content::Created))));
-        if created {
-            return used(format!("a created record in {segment}"));
-        }
+    let Some(file) = listed.iter().find(|file| file.name == segment) else {
+        return Ok(None);
+    };
+    if file.len > NEW_LOG_LEN {
+        return Ok(Some(format!("{segment} with {} bytes", file.len)));
     }
-    Ok(listed.into_iter().map(|file| file.name).collect())
+    let bytes = files.read(&segment)?;
+    // Neither the header nor the number is asked.
+    let created = frame(&bytes, HEADER_LEN, 1, None)
+        .is_ok_and(|found| matches!(content(&found), Ok((_, Content::Created))));
+    Ok(created.then(|| format!("a created record in {segment}")))
 }

@@ -7,7 +7,7 @@ use crabraft_core::Restored;
 use crabraft_storage::disk::{Disk, Rules};
 use crabraft_storage::{Log, LogSettings, OpenError, Operation, Planned, Process, create};
 
-use crate::folders::{identity, segment};
+use crate::folders::{agrees_with_creation, identity, segment};
 use crate::restart::{Noted, UNUSED, everything};
 use crate::writing::{
     FAILURES, HALF, PARTS, base, large, power_failure, ready, settings, small, states, store_all,
@@ -319,9 +319,13 @@ fn allowed(step: &Step, part: u64, power: bool) -> Vec<Outcome> {
 }
 
 fn next_start(disk: Disk) -> Outcome {
+    let before = disk.clone();
     match Log::open(disk, &identity(), large()) {
         Ok((_, restored)) => Ok(restored),
-        Err((OpenError::Refused(refusal), _)) => Err(refusal.reason.code()),
+        Err((OpenError::Refused(refusal), _)) => {
+            agrees_with_creation(&before, &refusal);
+            Err(refusal.reason.code())
+        }
         Err((error, _)) => panic!("the next start: {error}"),
     }
 }

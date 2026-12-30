@@ -9,7 +9,8 @@ use crabraft_core::{Entry, HardState, LogIndex, NodeId, Payload, Restored, Snaps
 use crabraft_storage::disk::{Disk, Rules};
 use crabraft_storage::format::{Content, Header, Place, SnapshotRef, encode};
 use crabraft_storage::{
-    Body, Files, Identity, LOCK, Planned, RealFiles, Record, Refusal, SnapshotKind, decide, replay,
+    Body, CreateError, Files, Identity, LOCK, Planned, RealFiles, Record, Refusal, SnapshotKind,
+    create, decide, replay,
 };
 
 pub fn identity() -> Identity {
@@ -312,6 +313,19 @@ pub fn on_files(folder: &Path) -> Snapshot {
     found
 }
 
+/// For F1 and F4, whichever test meets them: the message says to run the create command exactly
+/// if the command wouldn't answer that the folder holds data.
+pub fn agrees_with_creation(disk: &Disk, refusal: &Refusal) {
+    if matches!(refusal.reason.code(), "F1" | "F4") {
+        let mut disk = disk.clone();
+        disk.kill();
+        let result = create(&mut disk, &identity());
+        let used = matches!(result, Err(CreateError::Used { .. }));
+        let line = refusal.first_line("node");
+        assert_eq!(line.contains("run it"), !used, "{line} {result:?}");
+    }
+}
+
 /// Decides on the simulated disk and demands that no byte changed and no operation that
 /// changes something was called.
 pub fn decide_unchanged(disk: &mut Disk) -> Result<Restored, Refusal> {
@@ -324,6 +338,9 @@ pub fn decide_unchanged(disk: &mut Disk) -> Result<Restored, Refusal> {
     );
     disk.kill();
     assert_eq!(on_disk(disk), before, "outcome: bytes changed");
+    if let Err(refusal) = &result {
+        agrees_with_creation(disk, refusal);
+    }
     result.map(|found| found.restored)
 }
 

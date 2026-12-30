@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 
 use crabraft_core::{LogIndex, NodeId, Restored, SnapshotMeta, Term};
 
+use crate::create::why_used;
 use crate::files::{FileError, FileErrorKind, Files, LOCK, Listed};
 use crate::format::{Broken, Content, Frame, Header, SnapshotRef, Undecodable, content, frame};
 use crate::record::{Body, Rule, State};
@@ -175,7 +176,7 @@ struct Reading<'a> {
     /// The number of the last valid record.
     number: Option<u64>,
     first: u64,
-    /// Nothing but `LOCK` and a segment 1 that is too short to hold a vote.
+    /// Creating again is allowed (rule N3).
     unfinished: bool,
     /// Whether the segment that is read holds a record with entries or a snapshot.
     holds_data: bool,
@@ -584,9 +585,11 @@ pub fn recover(files: &impl Files, identity: &Identity) -> Result<Found, Refusal
         .iter()
         .filter_map(|file| segment_id(&file.name))
         .collect();
-    reading.unfinished = listed.iter().all(|file| {
-        file.name == LOCK || (segment_id(&file.name) == Some(1) && file.len <= NEW_LOG_LEN)
-    });
+    // The rule of the create command, so that the message of F4 agrees with what it would do.
+    reading.unfinished = match why_used(files, &listed) {
+        Ok(why) => why.is_none(),
+        Err(error) => return Err(reading.unreadable(segment_name(1), error)),
+    };
     let Some(&highest) = segments.last() else {
         return Err(reading.no_start(1, 0, "no file".to_owned()));
     };
