@@ -46,14 +46,14 @@ pub(crate) fn open(disk: Disk, settings: LogSettings) -> Log<Disk> {
 }
 
 /// What the core asks to be stored.
-struct Ready {
+pub(crate) struct Ready {
     hard_state: HardState,
     entries: Vec<Entry>,
 }
 
 /// Term 2, a vote and these entries of term 2 from index 3 on. Each counts more than 50 bytes,
 /// so a `record_bytes` of 100 splits them.
-fn ready(count: u64) -> Ready {
+pub(crate) fn ready(count: u64) -> Ready {
     Ready {
         hard_state: state(2, Some(3)),
         entries: (3..3 + count).map(|i| command(i, 2, vec![7; 40])).collect(),
@@ -61,7 +61,7 @@ fn ready(count: u64) -> Ready {
 }
 
 /// Stores the whole `Ready`, one record after the other.
-fn store_all(log: &mut Log<Disk>, ready: &Ready) -> Result<(), StorageFailed> {
+pub(crate) fn store_all<F: Files>(log: &mut Log<F>, ready: &Ready) -> Result<(), StorageFailed> {
     let mut rest = &ready.entries[..];
     loop {
         let taken = log.store(ready.hard_state, rest)?;
@@ -73,7 +73,7 @@ fn store_all(log: &mut Log<Disk>, ready: &Ready) -> Result<(), StorageFailed> {
 }
 
 /// The state before the `Ready`, and after each of its records.
-fn states(ready: &Ready, split: bool) -> Vec<Restored> {
+pub(crate) fn states(ready: &Ready, split: bool) -> Vec<Restored> {
     let mut folder = base();
     let mut states = vec![folder.restored()];
     let size = if split { 1 } else { ready.entries.len() };

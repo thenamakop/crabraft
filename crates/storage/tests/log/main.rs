@@ -13,4 +13,5 @@ mod folders;
 mod recovery;
 mod refusals;
 mod restart;
+mod walk;
 mod writing;

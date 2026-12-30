@@ -187,7 +187,7 @@ fn a_torn_first_record_behind_a_link_syncs_both_segments() {
 
 /// A folder that a start has to change at every point: two segments below a gap, segment 4
 /// with a torn tail, segment 5 left by a rollover, and a snapshot file that nothing names.
-fn everything() -> Folder {
+pub(crate) fn everything() -> Folder {
     let mut folder = Folder::default();
     folder.files.insert(LOCK.to_owned(), Vec::new());
     folder.number = 56;
@@ -207,7 +207,7 @@ fn everything() -> Folder {
     folder
 }
 
-const UNUSED: &str = "snapshot-0000000000000009.snap";
+pub(crate) const UNUSED: &str = "snapshot-0000000000000009.snap";
 /// How many operations steps 1 to 4 need on [`everything`], and steps 1 to 5.
 const BEFORE_STEP_5: u64 = 7;
 const ALL: u64 = 10;
