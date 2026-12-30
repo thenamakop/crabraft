@@ -875,7 +875,7 @@ Only after the decision to start, in this order:
 
 A failure in steps 1 to 4 stops the node (K2), including a failure to delete the empty k+1: its name would block the next rollover. It isn't a refusal, so its exit code is the one for failed storage. A failure in step 5 is reported and changes nothing else.
 
-The cut must be synced before the first new record. Otherwise the old bytes could come back behind a new, shorter record after a power failure.
+The cut must be synced before the first new record. Otherwise the old bytes could come back behind a new, shorter record after a power failure. *One case stays open.* If that sync fails, the node stops. If only the process ends, the next start finds a file that is already short, has nothing to cut, and its sync may not cover the earlier cut. After a power failure the old bytes can then come back behind the new records. They belong to a record that was never acknowledged. A start treats them like any broken tail, and ignores them behind a link.
 
 *Why k+1 is emptied before it is deleted.* On Windows a deletion has no documented durability. If the node repeats the rollover right after the restart, the new header has the same bytes as the old one. If a power failure then brought back the old file in place of the new one, its header would look valid, and the acknowledged records of the new k+1 would be gone unnoticed. An empty file has no valid header, so the link in k points to nothing usable, and the node refuses (F7).
 
@@ -934,7 +934,7 @@ Every refusal prints: the reason, the file, the byte offset, the record number, 
 | F1 | Folder missing or empty | `no data in <folder>. If the create command never reported success for this node, run it. If it ever did, this node's data is gone: don't create it again` |
 | F2 | `LOCK` missing | Log valid: `LOCK is missing but the log is complete. Make sure that no process uses this folder, then create an empty file named LOCK`. Otherwise: the reason that the log gives |
 | F3 | Lock held | `another process is using <folder>` |
-| F4 | No proof that creation finished | Segment 1 missing or at most 252 bytes, and nothing else in the folder: `creation didn't finish. If the create command never reported success, run it again. If it ever did, this node's data is gone: don't create it again`. Otherwise: `the start of segment 1 is damaged or isn't a crabraft log. This node may have been used, so it can't be created again` |
+| F4 | No proof that creation finished | Creating again is allowed (N3: nothing but `LOCK` and a segment 1 that is missing, or is at most 252 bytes and has no valid created record): `creation didn't finish. If the create command never reported success, run it again. If it ever did, this node's data is gone: don't create it again`. Otherwise: `the start of segment 1 is damaged or isn't a crabraft log. This node may have been used, so it can't be created again` |
 | F5 | Unknown format: the first header has a right checksum, but another magic number or format version | `<file> has format <a>, this program needs <b>` |
 | F6 | Other identity | `this folder belongs to node <a> of cluster <b> with members <c>, but the configuration says ...` |
 | F7 | Segment missing | `segment <id> is missing or its header is damaged` |
@@ -975,8 +975,8 @@ Every refusal prints: the reason, the file, the byte offset, the record number, 
 | Nodes are created with different member lists | Two groups can each elect a leader (N1) |
 | Two clusters have the same cluster id and members | Their fingerprints are equal |
 | Creation is repeated after the files were lost | The node forgets its votes. The command and the documentation say: never create a node again if it ever reported success. On Windows a power failure can lose files of a used node, which then looks like an unfinished creation. That is why the messages of F1 and F4 ask whether creation ever reported success |
-| The sync of the parent folder failed during creation, and creation was repeated without deleting the folder | If the file system doesn't repeat the failed sync, the whole folder can be missing after a power failure: F1, and everything the node promised is gone. Which file systems behave like this isn't checked |
-| The disk or a layer above it reports a sync that it didn't do, or skips writes with unchanged content | K1 and K3 don't hold |
+| The sync of the folder or of its parent failed during creation, and creation was repeated without deleting the folder | If the file system doesn't repeat the failed sync, a name can be missing after a power failure. After the parent's sync it is the whole folder: F1, and everything the node promised is gone. After the folder's own sync it is the name of `LOCK`: F2. Which file systems behave like this isn't checked |
+| The disk or a layer above it reports a sync that it didn't do, or skips writes with unchanged content, or a new length equal to the old one | K1 and K3 don't hold |
 | ext4 with `data=journal` | The first sync succeeds and the failure appears at the next one, so a record that was already acknowledged can be the bad one |
 | Windows after a failed `FlushFileBuffers` | Unknown. The study behind K2 and K3 covers Linux only |
 | A power failure during a write damages other bytes in the same sector | A synced record could be lost, either when the next record is added or when K3 writes the last one again. We assume that every byte is afterwards either old or new |
