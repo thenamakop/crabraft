@@ -828,7 +828,7 @@ Nothing is changed in this step (K11). Every "refuse" names a reason from sectio
    | no | the same, but the sequence number of the valid header is **more than** 2 higher | The header was written when k was complete, so records of k are missing: refuse (F8) |
    | no | longer, or not the highest segment | The link was synced before k+1 was used, so it is damaged: refuse (F8) |
    | yes | valid header with the next sequence number | Normal |
-   | yes | missing, or its header is anything else | Refuse (F7), also if records follow the header |
+   | yes | missing, or its header is anything else | Refuse (F7), also if records follow the header. A valid header that can't be decoded is F9 (point 3) |
 
    The number is 2 higher because the link would have the one in between. This comparison finds damage to the last record of k, which the search can't find, because nothing valid follows it.
 
@@ -840,10 +840,13 @@ Nothing is changed in this step (K11). Every "refuse" names a reason from sectio
    - a record's term goes down;
    - the vote changes or disappears within one term (from none to a vote is allowed);
    - a header disagrees with what the records before it gave;
-   - a record of type *created* or *header* stands where none belongs, or a link names another segment than the next one. Points 5 and 7 come first where they apply;
+   - a record stands where its type doesn't belong, for example a second header, or a link names another segment than the next one. Points 5 and 7 come first where they apply;
    - the entries of one record don't have consecutive indexes;
    - an entry has index 0, or an index at or below the snapshot position;
-   - a compact record has an index above the last index, or the snapshot position goes down.
+   - a compact record has an index above the last index, or the snapshot position goes down;
+   - a compact record gives another term than the log has at its index, as far as that term is known;
+   - the term of a snapshot is above the term of its record, or below the term of the snapshot before it;
+   - a header contradicts itself: its snapshot index is above its last index, its snapshot term above its last term, or its last term above its own term.
 
    *When reading starts above segment 1,* the first header gives the starting state: term, vote, snapshot reference, last index L and its term. The entries between the snapshot index and L aren't there, because their segments were deleted. During the replay, the log may have this hole:
    - An entry's term is compared with the entry before it only if the term of that one is known: it is present, it is the snapshot position, or it is entry L of the first header and hasn't been replaced.
@@ -903,7 +906,7 @@ The table shows the result after a killed process. After a power failure before 
 
 *Why this can't erase a vote.* A node runs only with proof of creation, so its first vote is in a later record. That record is synced before the vote leaves (K1), so by then segment 1 is longer than H, or a later segment exists. No refused start can shorten a file (K11). Without N3, a damaged log would look like an unfinished creation.
 
-**N1. Fingerprint.** The CRC32C of cluster id, format version and sorted member ids, shown as 8 hex digits. Nodes and clients compare it on every connection. If it differs, the connection is closed with a clear error on both sides.
+**N1. Fingerprint.** The CRC32C of cluster id, format version and sorted member ids, shown as 8 hex digits. All fields are little-endian: cluster id (8 bytes), format version (2), then every member id (8 each). Nodes and clients compare it on every connection. If it differs, the connection is closed with a clear error on both sides.
 
 - It is a detector, not a safety rule. If nodes 1 and 2 are created with members {1,2,3} and nodes 3 to 5 with {1,2,3,4,5}, each group has a majority of its own list, and each can elect a leader without the other. N1 only makes this visible when the groups meet.
 - A mismatch never stops a running node. Closing a connection is the same as losing messages. Otherwise one stray node could stop a healthy cluster.
