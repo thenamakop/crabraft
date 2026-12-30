@@ -282,6 +282,15 @@ fn an_installed_snapshot_covers_a_hole_that_ends_above_it() {
 }
 
 #[test]
+fn a_compact_record_inside_a_hole_is_not_compared() {
+    // The term of entry 2 isn't known, whatever the record says is taken.
+    let mut folder = above_a_deletion(3, (3, 2));
+    folder.compact(3, 2, 1);
+    folder.put(3, state(3, None), &entries(&[(3, 2)]));
+    assert_eq!(starts(&folder), restored(3, (2, 1), vec![entry(3, 2)]));
+}
+
+#[test]
 fn only_the_names_that_a_node_writes_are_segments() {
     let mut folder = Folder::six();
     folder

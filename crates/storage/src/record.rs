@@ -52,6 +52,15 @@ pub enum Rule {
     BelowSnapshot,
     #[error("a snapshot is above the last index, or below the snapshot position")]
     SnapshotPosition,
+    #[error("a compact record gives another term than the log has at its index")]
+    CompactTerm,
+    #[error(
+        "the term of a snapshot is above the term of its record, or below the term of the \
+         snapshot before it"
+    )]
+    SnapshotTerm,
+    #[error("the header contradicts itself")]
+    HeaderItself,
 }
 
 /// What the records read so far have built, one record at a time.
@@ -157,6 +166,14 @@ impl State {
                 let above = *kind == SnapshotKind::Compact && meta.index > self.last().0;
                 if above || meta.index < old.snapshot.index {
                     return Err(Rule::SnapshotPosition);
+                }
+                if meta.term > hard_state.term || meta.term < old.snapshot.term {
+                    return Err(Rule::SnapshotTerm);
+                }
+                // In a hole the term at the index isn't known, and nothing is compared.
+                let known = self.term_at(meta.index);
+                if *kind == SnapshotKind::Compact && known.is_some_and(|term| term != meta.term) {
+                    return Err(Rule::CompactTerm);
                 }
             }
         }

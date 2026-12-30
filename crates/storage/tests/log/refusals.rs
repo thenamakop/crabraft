@@ -592,6 +592,88 @@ fn f9_a_later_header_of_another_format() {
     refuses("f9_later_header", &folder, "F9", &unknown(8));
 }
 
+const COMPACT_TERM: &str = "a compact record gives another term than the log has at its index";
+const SNAPSHOT_TERM: &str = "the term of a snapshot is above the term of its record, or below the \
+                             term of the snapshot before it";
+const ITSELF: &str = "the header contradicts itself";
+
+fn install(index: u64, term: u64) -> Content {
+    Content::Snapshot {
+        kind: SnapshotKind::Install,
+        file: reference(index, term),
+    }
+}
+
+#[test]
+fn f10_a_compact_record_with_another_term() {
+    let mut folder = Folder::new();
+    folder.put(1, state(2, Some(1)), &entries(&[(1, 1), (2, 1)]));
+    folder.compact(1, 2, 2);
+    refuses("f10_compact", &folder, "F10", &contradicts(4, COMPACT_TERM));
+}
+
+#[test]
+fn f10_a_snapshot_term_above_the_record() {
+    let mut folder = Folder::new();
+    folder.put(1, state(2, None), &install(5, 3));
+    folder
+        .files
+        .insert(SNAPSHOT.to_owned(), SNAPSHOT_BYTES.to_vec());
+    refuses("f10_above", &folder, "F10", &contradicts(3, SNAPSHOT_TERM));
+}
+
+#[test]
+fn f10_a_snapshot_term_that_goes_down() {
+    let mut folder = Folder::new();
+    folder.put(1, state(3, None), &install(2, 2));
+    folder.put(1, state(3, None), &install(5, 1));
+    folder
+        .files
+        .insert(SNAPSHOT.to_owned(), SNAPSHOT_BYTES.to_vec());
+    refuses("f10_lower", &folder, "F10", &contradicts(4, SNAPSHOT_TERM));
+}
+
+/// Only segment 3 is left, and its header, number 57, has these values. An entry that replaces
+/// what is in front of the last index may follow.
+fn first_header(
+    test: &str,
+    term: u64,
+    snapshot: (u64, u64),
+    last: (u64, u64),
+    then: Option<(u64, u64)>,
+) {
+    let mut folder = Folder::default();
+    folder.files.insert(LOCK.to_owned(), Vec::new());
+    folder
+        .files
+        .insert(SNAPSHOT.to_owned(), SNAPSHOT_BYTES.to_vec());
+    folder.number = 56;
+    let mut header = folder.header_content();
+    header.snapshot = Some(reference(snapshot.0, snapshot.1));
+    header.last_index = LogIndex(last.0);
+    header.last_term = Term(last.1);
+    folder.put(3, state(term, None), &Content::Header(header));
+    if let Some(entry) = then {
+        folder.put(3, state(term, None), &entries(&[entry]));
+    }
+    refuses(test, &folder, "F10", &contradicts(57, ITSELF));
+}
+
+#[test]
+fn f10_a_header_with_its_snapshot_above_the_last_index() {
+    first_header("f10_self_index", 2, (10, 2), (5, 2), None);
+}
+
+#[test]
+fn f10_a_header_with_its_snapshot_term_above_the_last_term() {
+    first_header("f10_self_snapshot_term", 3, (10, 3), (12, 2), Some((11, 3)));
+}
+
+#[test]
+fn f10_a_header_with_its_last_term_above_its_term() {
+    first_header("f10_self_last_term", 1, (10, 2), (10, 2), None);
+}
+
 #[test]
 fn f4_a_segment_with_the_id_0_is_none() {
     let mut folder = Folder::default();

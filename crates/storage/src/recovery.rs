@@ -342,6 +342,15 @@ impl Reading<'_> {
                 self.snapshot = header.snapshot;
             }
         }
+        let above_its_last = header.snapshot.is_some_and(|snapshot| {
+            snapshot.index > header.last_index || snapshot.term > header.last_term
+        });
+        if above_its_last || header.last_term > hard_state.term {
+            let reason = Reason::Contradiction(number, Rule::HeaderItself);
+            let found = format!("term {}, {header:?}", hard_state.term.0);
+            let expected = "a header that agrees with itself";
+            return Err(self.refuse(reason, name, Some(0), expected, found));
+        }
         let (last_index, last_term) = self.state.last();
         let state = &self.state.restored;
         let agrees = found == *self.identity
