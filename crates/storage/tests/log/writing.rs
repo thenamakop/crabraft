@@ -371,11 +371,11 @@ fn settings_out_of_range() {
 }
 
 /// The call fails for this cause, changes nothing, and every later call fails the same way.
-fn cannot_write(folder: &Folder, entries: &[Entry], cause: Cause) {
+fn cannot_write(folder: &Folder, entries: &[Entry], cause: &Cause) {
     let mut log = open(folder.disk(), large());
     let before = on_disk(log.files_mut());
     let failed = log.store(state(2, None), entries).unwrap_err();
-    assert_eq!(failed.cause, cause);
+    assert_eq!(&failed.cause, cause);
     assert_eq!(log.store(state(2, None), &[]), Err(failed));
     assert_eq!(on_disk(log.files_mut()), before);
 }
@@ -383,14 +383,14 @@ fn cannot_write(folder: &Folder, entries: &[Entry], cause: Cause) {
 #[test]
 fn what_cannot_be_written_ends_the_log() {
     let too_large = command(3, 2, vec![0; 5 << 20]);
-    cannot_write(&base(), &[too_large], Cause::DoesNotFit);
+    cannot_write(&base(), &[too_large], &Cause::DoesNotFit);
     // The only segment is number 3, and its header has the largest number.
     let mut last = Folder::default();
     last.files
         .insert(crabraft_storage::LOCK.to_owned(), Vec::new());
     last.number = u64::MAX - 1;
     last.header(3);
-    cannot_write(&last, &[], Cause::Overflow);
+    cannot_write(&last, &[], &Cause::Overflow);
 }
 
 /// The log isn't opened, and the files come back unchanged.
