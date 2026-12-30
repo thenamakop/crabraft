@@ -7,8 +7,14 @@
 
 use std::collections::BTreeMap;
 
+use crate::create::create;
 use crate::files::{FileError, FileErrorKind, Files, FolderSync, LOCK, Listed};
+use crate::format::{self, Place, SnapshotRef, encode};
+use crate::log::{done, failed};
 use crate::process::{Operation, Process, Turn, part_of};
+use crate::record::{Body, Record};
+use crate::recovery::{Identity, NEW_LOG_LEN, segment_name, snapshot_name};
+use crate::refusal::{Cause, CreateError};
 
 /// What a sync of a folder does (Sim 7.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,7 +41,7 @@ trait Change<T> {
     fn apply(&self, to: &mut T);
 
     /// What a power failure leaves of a change that isn't durable.
-    fn survive(&self, to: &mut T, choose: &mut dyn FnMut(u64) -> u64) {
+    fn survive(&self, to: &mut T, choose: &mut dyn FnMut(u64) -> u64, _: &mut Survived) {
         if choose(2) == 1 {
             self.apply(to);
         }
@@ -94,14 +100,16 @@ impl<T: Clone, C: Change<T>> Layers<T, C> {
         }
     }
 
-    fn power_failure(&mut self, choose: &mut dyn FnMut(u64) -> u64) {
+    fn power_failure(&mut self, choose: &mut dyn FnMut(u64) -> u64) -> Survived {
+        let mut survived = Survived::default();
         for (change, state) in std::mem::take(&mut self.changes) {
             if state == State::Synced {
                 change.apply(&mut self.durable);
             } else {
-                change.survive(&mut self.durable, choose);
+                change.survive(&mut self.durable, choose, &mut survived);
             }
         }
+        survived
     }
 }
 
@@ -144,7 +152,12 @@ impl Change<Vec<u8>> for Content {
     /// A write is cut into up to four pieces, and each survives or not. A lost byte inside the
     /// file keeps its old value, and beyond the old end it reads as zero.
     // TODO: old blocks of deleted files beyond the old end (Sim 7.2), for Phase 8.
-    fn survive(&self, file: &mut Vec<u8>, choose: &mut dyn FnMut(u64) -> u64) {
+    fn survive(
+        &self,
+        file: &mut Vec<u8>,
+        choose: &mut dyn FnMut(u64) -> u64,
+        survived: &mut Survived,
+    ) {
         let Self::Write { at, bytes } = self else {
             if choose(2) == 1 {
                 self.apply(file);
@@ -153,6 +166,9 @@ impl Change<Vec<u8>> for Content {
         };
         let at = size(*at);
         let end = at.saturating_add(bytes.len());
+        let old = file.len();
+        // Whether a piece of this write is lost, and the first lost byte behind the old end.
+        let (mut lost, mut behind) = (false, None);
         // Judged on its own: the new length can survive while the last piece is lost.
         let longer = end > file.len() && choose(2) == 1;
         let mut ends: Vec<usize> = (0..choose(4))
@@ -165,12 +181,20 @@ impl Change<Vec<u8>> for Content {
             if choose(2) == 1 {
                 let piece = bytes.get(from..to).unwrap_or_default();
                 put(file, at.saturating_add(from), piece);
+                survived.later_piece |= lost && !piece.is_empty();
+            } else if to > from {
+                lost = true;
+                if at.saturating_add(to) > old {
+                    behind.get_or_insert(at.saturating_add(from).max(old));
+                }
             }
             from = to;
         }
         if longer && file.len() < end {
             file.resize(end, 0);
         }
+        survived.lost |= lost;
+        survived.zeros |= behind.is_some_and(|byte| byte < file.len());
     }
 }
 
@@ -193,6 +217,19 @@ impl Change<BTreeMap<String, u64>> for Name {
             }
         }
     }
+
+    fn survive(
+        &self,
+        names: &mut BTreeMap<String, u64>,
+        choose: &mut dyn FnMut(u64) -> u64,
+        survived: &mut Survived,
+    ) {
+        if choose(2) == 1 {
+            self.apply(names);
+        } else {
+            survived.removed |= matches!(self, Self::Created(..));
+        }
+    }
 }
 
 /// The folder itself was made.
@@ -203,6 +240,24 @@ impl Change<bool> for Made {
     fn apply(&self, exists: &mut bool) {
         *exists = true;
     }
+}
+
+/// What a power failure did to the changes that weren't durable. The simulator counts it
+/// (Sim 8.4). The bytes of a file that is gone with its creation aren't looked at.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "four things that can each happen or not"
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Survived {
+    /// A piece of a write was lost.
+    pub lost: bool,
+    /// A piece of a write survived behind a piece of the same write that was lost.
+    pub later_piece: bool,
+    /// A creation was lost, so a file is gone.
+    pub removed: bool,
+    /// A lost piece behind the old end reads as zeros.
+    pub zeros: bool,
 }
 
 /// One node folder on the simulated disk.
@@ -262,6 +317,52 @@ fn part(turn: Turn) -> Option<u64> {
     }
 }
 
+/// The disk of a node whose log holds these records behind the created one, all of it
+/// durable, for a script that starts from a given state.
+///
+/// # Errors
+/// [`CreateError`].
+pub fn holding(identity: &Identity, records: &[Record]) -> Result<Disk, CreateError> {
+    let mut disk = Disk::new(Rules::Posix);
+    create(&mut disk, identity)?;
+    let log = segment_name(1);
+    let unfit = |_| failed(&log, Cause::DoesNotFit);
+    let (mut position, mut number, mut snapshots) = (NEW_LOG_LEN, 2_u64, 0_u64);
+    for record in records {
+        number = number.saturating_add(1);
+        let content = match &record.body {
+            Body::Entries(entries) => format::Content::Entries(entries.clone()),
+            Body::Snapshot { meta, kind } => {
+                snapshots = snapshots.saturating_add(1);
+                // An empty file, whose checksum is 0.
+                let name = snapshot_name(snapshots);
+                done(disk.create(&name), Operation::Create, &name)?;
+                done(disk.sync(&name), Operation::Sync, &name)?;
+                let file = SnapshotRef {
+                    index: meta.index,
+                    term: meta.term,
+                    file: snapshots,
+                    len: 0,
+                    checksum: 0,
+                };
+                format::Content::Snapshot { kind: *kind, file }
+            }
+        };
+        let place = Place {
+            segment: 1,
+            position,
+            sequence: number,
+        };
+        let bytes = encode(place, record.hard_state, &content).map_err(unfit)?;
+        done(disk.write(&log, position, &bytes), Operation::Write, &log)?;
+        position = position.saturating_add(wide(bytes.len()));
+    }
+    done(disk.sync(&log), Operation::Sync, &log)?;
+    done(disk.sync_folder(), Operation::SyncFolder, &log)?;
+    disk.kill();
+    Ok(disk)
+}
+
 /// Whether a creation is done. It can't be done in part (Sim 7.3).
 fn creates(turn: Turn) -> bool {
     part(turn).is_none_or(|part| part >= HALF)
@@ -296,11 +397,12 @@ impl Disk {
     }
 
     /// The power fails. `choose(n)` gives a number from 0 to `n - 1`.
-    pub fn power_failure(&mut self, choose: &mut dyn FnMut(u64) -> u64) {
-        for file in self.files.values_mut() {
-            file.power_failure(choose);
+    pub fn power_failure(&mut self, choose: &mut dyn FnMut(u64) -> u64) -> Survived {
+        let mut of_files = Vec::new();
+        for (&file, content) in &mut self.files {
+            of_files.push((file, content.power_failure(choose)));
         }
-        self.names.power_failure(choose);
+        let mut survived = self.names.power_failure(choose);
         self.folder.power_failure(choose);
         if !self.folder.durable {
             self.names = Layers::default();
@@ -308,8 +410,16 @@ impl Disk {
         let named = &self.names.durable;
         self.files
             .retain(|file, _| named.values().any(|named| named == file));
+        for (file, of_file) in of_files {
+            if self.files.contains_key(&file) {
+                survived.lost |= of_file.lost;
+                survived.later_piece |= of_file.later_piece;
+                survived.zeros |= of_file.zeros;
+            }
+        }
         self.rival = false;
         self.kill();
+        survived
     }
 
     /// Another user of the folder takes the lock, or gives it back.

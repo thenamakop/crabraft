@@ -5,8 +5,13 @@
 
 use std::collections::BTreeSet;
 
-use crabraft_storage::disk::{Disk, Rules};
-use crabraft_storage::{FileErrorKind, Files, FolderSync, LOCK, Planned};
+use crabraft_core::{Entry, HardState, LogIndex, NodeId, Payload, SnapshotMeta, Term};
+use crabraft_storage::disk::{self, Disk, Rules, Survived};
+use crabraft_storage::format::MOST_ENTRY_BYTES;
+use crabraft_storage::{
+    Body, FileErrorKind, Files, FolderSync, Identity, LOCK, Log, LogSettings, Planned, Record,
+    SnapshotKind, replay,
+};
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::{Rng, SeedableRng};
 
@@ -375,5 +380,107 @@ fn a_crash_at_a_deletion_deletes_or_not() {
         assert!(disk.delete("a").is_err());
         disk.kill();
         assert_eq!(disk.read("a").is_ok(), left, "{part}");
+    }
+}
+
+/// The power fails and takes these choices, in the order in which they are asked for.
+fn power_failure_with(disk: &mut Disk, choices: &[u64]) -> Survived {
+    let mut choices = choices.iter();
+    let survived = disk.power_failure(&mut |_| *choices.next().expect("another choice"));
+    assert_eq!(choices.next(), None, "a choice that nothing asked for");
+    survived
+}
+
+#[test]
+fn a_power_failure_says_what_it_did() {
+    let nothing = Survived::default();
+    let lost = Survived {
+        lost: true,
+        ..nothing
+    };
+    let appended = || {
+        let mut disk = disk_with(b"old");
+        disk.write("a", 3, b"new").unwrap();
+        disk
+    };
+    // Longer or not, the number of cuts, each cut, and then each piece.
+    let whole = power_failure_with(&mut appended(), &[1, 0, 1]);
+    assert_eq!(whole, nothing);
+    assert_eq!(power_failure_with(&mut appended(), &[0, 0, 0]), lost);
+    // The new length survives and the bytes don't.
+    let zeros = Survived {
+        zeros: true,
+        ..lost
+    };
+    assert_eq!(power_failure_with(&mut appended(), &[1, 0, 0]), zeros);
+    let later = Survived {
+        later_piece: true,
+        ..zeros
+    };
+    assert_eq!(power_failure_with(&mut appended(), &[1, 1, 1, 0, 1]), later);
+    // A lost piece inside the old content keeps its old value.
+    let mut inside = disk_with(b"old");
+    inside.write("a", 0, b"new").unwrap();
+    assert_eq!(power_failure_with(&mut inside, &[0, 0]), lost);
+
+    // A creation that is lost takes the file, and nothing of its content counts.
+    let mut created = disk_with(b"old");
+    created.create("b").unwrap();
+    created.write("b", 0, b"new").unwrap();
+    let removed = Survived {
+        removed: true,
+        ..nothing
+    };
+    assert_eq!(power_failure_with(&mut created, &[0, 0, 0, 0]), removed);
+}
+
+/// What recovery reads from a disk with given records is what `replay` makes of them.
+#[test]
+fn a_disk_with_given_records_is_read_as_replay_reads_them() {
+    let identity = Identity {
+        cluster: 1,
+        node: NodeId(1),
+        members: vec![NodeId(1), NodeId(2), NodeId(3)],
+    };
+    let record = |term, body| {
+        let hard_state = HardState {
+            term: Term(term),
+            vote: None,
+        };
+        Record { hard_state, body }
+    };
+    let entries = |terms: &[u64]| {
+        let entry = |(&term, index)| Entry {
+            index: LogIndex(index),
+            term: Term(term),
+            payload: Payload::Command(vec![7]),
+        };
+        Body::Entries(terms.iter().zip(1..).map(entry).collect())
+    };
+    let snapshot = |index| Body::Snapshot {
+        meta: SnapshotMeta {
+            index: LogIndex(index),
+            term: Term(1),
+        },
+        kind: SnapshotKind::Install,
+    };
+    // Those of the scripts, and two snapshots, each with a file of its own.
+    let cases = [
+        vec![],
+        vec![record(4, entries(&[]))],
+        vec![record(u64::MAX, entries(&[]))],
+        vec![record(1, entries(&[1]))],
+        vec![record(2, entries(&[1, 1, 2]))],
+        vec![record(1, snapshot(1))],
+        vec![record(1, snapshot(5))],
+        vec![record(1, snapshot(2)), record(1, snapshot(5))],
+    ];
+    for records in cases {
+        let mut disk = disk::holding(&identity, &records).unwrap();
+        disk.power_failure(&mut |_| 0);
+        let settings = LogSettings::new(4096, MOST_ENTRY_BYTES).unwrap();
+        let (log, restored) = Log::open(disk, &identity, settings).unwrap();
+        assert_eq!(restored, replay(&records), "{records:?}");
+        assert_eq!(log.reported(), [], "{records:?}");
     }
 }
