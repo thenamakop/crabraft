@@ -356,6 +356,31 @@ fn f10_a_header_disagrees() {
 }
 
 #[test]
+fn f10_the_first_header_names_its_own_number() {
+    // Only segment 3 is left. Its header has number 57, and says that the last entry is at 0
+    // with term 5, but index 0 has term 0.
+    let mut folder = Folder::default();
+    folder.files.insert(LOCK.to_owned(), Vec::new());
+    folder.number = 56;
+    let mut header = folder.header_content();
+    header.last_term = Term(5);
+    folder.put(3, state(5, None), &Content::Header(header));
+    refuses("f10_first_header", &folder, "F10", &contradicts(57, HEADER));
+}
+
+/// A link to nowhere, under a name that isn't ours, as some editors leave one behind.
+#[cfg(unix)]
+#[test]
+fn a_dangling_link_of_another_name_does_not_matter() {
+    let folder = Folder::six();
+    let real = folder.real("dangling_link");
+    std::os::unix::fs::symlink("nowhere", real.join(".#notes")).unwrap();
+    let result = decide_on_files(&real, false);
+    assert_eq!(outcome(&result), "outcome: started");
+    assert_eq!(result.unwrap(), folder.restored());
+}
+
+#[test]
 fn f10_a_record_in_a_wrong_place() {
     after_six("f10_created", (2, Some(3)), &Content::Created, PLACE);
     let header = Content::Header(Folder::six().header_content());

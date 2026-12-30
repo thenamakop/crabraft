@@ -102,7 +102,13 @@ impl Files for RealFiles {
         for entry in fs::read_dir(&self.folder).map_err(FileError::from)? {
             let entry = entry.map_err(FileError::from)?;
             // Not `entry.metadata()`: on Windows it keeps an old length while a file is open.
-            let found = fs::metadata(entry.path()).map_err(FileError::from)?;
+            let found = fs::metadata(entry.path())
+                // A link to nowhere. An error here would read as "there is no folder".
+                .or_else(|error| match error.kind() {
+                    std::io::ErrorKind::NotFound => entry.metadata(),
+                    _ => Err(error),
+                })
+                .map_err(FileError::from)?;
             listed.push(Listed {
                 name: entry.file_name().to_string_lossy().into_owned(),
                 len: if found.is_dir() { 0 } else { found.len() },

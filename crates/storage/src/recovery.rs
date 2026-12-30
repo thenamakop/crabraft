@@ -256,7 +256,7 @@ impl Reading<'_> {
         let mut snapshot = None;
         let body = match content {
             Content::Header(header) => {
-                self.header(segment, hard_state, &header)?;
+                self.header(number, segment, hard_state, &header)?;
                 Body::Entries(Vec::new())
             }
             Content::Link { next } if Some(next) != segment.checked_add(1) => {
@@ -287,6 +287,7 @@ impl Reading<'_> {
     /// The identity of a header (F6), and whether it agrees with the records before it.
     fn header(
         &mut self,
+        number: u64,
         segment: u64,
         hard_state: crabraft_core::HardState,
         header: &Header,
@@ -297,7 +298,6 @@ impl Reading<'_> {
             node: header.node,
             members: header.members.clone(),
         };
-        let number = self.next_number();
         if self.number.is_none() {
             if found != *self.identity {
                 let reason = Reason::OtherNode {
@@ -332,11 +332,6 @@ impl Reading<'_> {
         if agrees {
             return Ok(());
         }
-        let number = if self.number.is_none() {
-            number
-        } else {
-            self.next_number()
-        };
         let expected = format!(
             "term {}, vote {:?}, snapshot {:?}, last index {}",
             state.term.0, state.vote, self.snapshot, last_index.0

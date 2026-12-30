@@ -99,8 +99,10 @@ impl State {
         if index == self.restored.snapshot.index {
             return Some(self.restored.snapshot.term);
         }
-        let present = self.restored.entries.iter().find(|e| e.index == index);
-        match present {
+        // The indexes rise, so a search by halves finds an entry, also in a long log.
+        let entries = &self.restored.entries;
+        let present = entries.binary_search_by_key(&index, |entry| entry.index);
+        match present.ok().and_then(|at| entries.get(at)) {
             Some(entry) => Some(entry.term),
             None if index == self.before => self.before_term,
             None => None,
@@ -174,7 +176,8 @@ impl State {
                         self.before = LogIndex(first.index.0.saturating_sub(1));
                         self.before_term = None;
                     }
-                    state.entries.retain(|entry| entry.index < first.index);
+                    let kept = state.entries.partition_point(|e| e.index < first.index);
+                    state.entries.truncate(kept);
                 }
                 state.entries.extend_from_slice(entries);
             }
