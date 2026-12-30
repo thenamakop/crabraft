@@ -1,9 +1,30 @@
 //! Write-ahead log, recovery and snapshots.
 
+// The server runs this crate, so it never panics on purpose.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::disallowed_macros,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::unwrap_used
+    )
+)]
+#![cfg_attr(test, allow(clippy::disallowed_macros))]
+
+mod files;
 mod mem;
 mod process;
+mod real;
 mod record;
 
+pub use files::{FileError, FileErrorKind, Files, FolderSync, Listed};
 pub use mem::{LogOp, MemLog, StorageError};
 pub use process::{Crashed, Operation, Planned, Process};
+pub use real::RealFiles;
 pub use record::{Body, Record, SnapshotKind, replay};
