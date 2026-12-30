@@ -3,11 +3,12 @@
 //!
 //! `CRAB_CHAINS=<number>[,<first seed>]` runs other chains. A seed gives the same chain every
 //! time.
-// TODO: Phase 8 adds snapshots and deleted segments to the chains.
+// TODO: Phase 8 adds snapshots and deleted segments to the chains. F11 then joins the refusals
+// that the Windows rules allow.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crabraft_core::{Entry, HardState, LogIndex, NodeId, Restored, Term};
+use crabraft_core::{Entry, HardState, LogIndex, NodeId, Payload, Restored, Term};
 use crabraft_storage::disk::{Disk, Rules};
 use crabraft_storage::format::{Content, MOST_ENTRY_BYTES, content, frame};
 use crabraft_storage::{
@@ -23,7 +24,7 @@ use crate::writing::{base, large, open, settings, small};
 const CHAINS: u64 = 3_000;
 
 /// What a chain must have met, over all seeds. None of the counts may be 0.
-const PROMISED: [&str; 9] = [
+const PROMISED: [&str; 14] = [
     "kills",
     "power failures",
     "failed syncs",
@@ -33,6 +34,11 @@ const PROMISED: [&str; 9] = [
     "last records written again with an effect",
     "faults during recovery",
     "old bytes behind a valid link",
+    "records with entries of an older term",
+    "no-op entries",
+    "whole logs of more than three entries replaced",
+    "stores refused after an error",
+    "chains that reach their last round",
 ];
 /// Only under the Windows rules, where a node may refuse to start.
 const REFUSED: &str = "chains that end with a refusal";
@@ -137,6 +143,8 @@ struct Chain<'a> {
     rewrite: Rewrite,
     /// Makes every command different, so that two states never look alike.
     commands: u64,
+    /// Under the Windows rules: every name of the creation survived a power failure.
+    names_kept: bool,
     counts: &'a mut Counts,
 }
 
@@ -220,6 +228,25 @@ impl Chain<'_> {
         }
     }
 
+    /// Creates the node without a fault, and a power failure loses nothing. Only the name of a
+    /// later segment can get lost after that, so most of these chains go on for long.
+    fn create_durably(&mut self) {
+        create(&mut self.disk, &identity()).unwrap();
+        count(self.counts, "power failures");
+        self.disk.power_failure(&mut |n| n - 1);
+        self.names_kept = true;
+        self.promised = Some(Restored::default());
+    }
+
+    /// Whether a start may refuse for this reason, once the node may have promised something.
+    fn may_refuse(&self, code: &str) -> bool {
+        match self.rules {
+            Rules::Posix => false,
+            Rules::Windows if self.names_kept => code == "F7",
+            Rules::Windows => matches!(code, "F1" | "F2" | "F4" | "F7"),
+        }
+    }
+
     /// Checks what a start gave, which from now on is promised.
     fn check(&mut self, found: &Restored) {
         let before = self.promised.clone().unwrap_or_default();
@@ -259,14 +286,25 @@ impl Chain<'_> {
         let last = state.entries.len() as u64;
         let mut first = last + 1;
         if last > 0 && self.below(4) == 0 {
-            first -= 1 + self.below(last.min(3));
+            first = if self.below(4) == 0 {
+                1
+            } else {
+                last - self.below(last.min(3))
+            };
         }
+        // A follower also gets entries of older terms, but their terms never go down.
+        let kept = state.entries.iter().rev().find(|e| e.index.0 < first);
+        let mut entry_term = kept.map_or(1, |entry| entry.term.0);
         let entries = (first..first + self.below(4))
             .map(|index| {
+                entry_term += self.below(term - entry_term + 1);
+                if self.below(4) == 0 {
+                    return entry(index, entry_term);
+                }
                 self.commands += 1;
                 let mut bytes = self.commands.to_le_bytes().to_vec();
                 bytes.resize(8 + usize::try_from(self.below(100)).unwrap(), 7);
-                command(index, term, bytes)
+                command(index, entry_term, bytes)
             })
             .collect();
         let hard_state = HardState {
@@ -274,6 +312,23 @@ impl Chain<'_> {
             vote,
         };
         (hard_state, entries)
+    }
+
+    /// Counts what a record that was stored adds to the kinds of records.
+    fn count_the_record(&mut self, (hard_state, entries): &InProgress) {
+        if entries.iter().any(|entry| entry.term < hard_state.term) {
+            count(self.counts, "records with entries of an older term");
+        }
+        for _ in entries.iter().filter(|e| e.payload == Payload::Noop) {
+            count(self.counts, "no-op entries");
+        }
+        let before = self.promised.as_ref().unwrap().entries.len();
+        if before > 3 && entries.first().is_some_and(|e| e.index == LogIndex(1)) {
+            count(
+                self.counts,
+                "whole logs of more than three entries replaced",
+            );
+        }
     }
 
     /// Stores one `Ready`, record by record. Says whether all of it was stored.
@@ -287,6 +342,7 @@ impl Chain<'_> {
             match log.store(*hard_state, rest) {
                 Ok(taken) => {
                     assert_eq!(taken, expected, "{}: rule K4", self.at());
+                    self.count_the_record(&record);
                     apply(self.promised.as_mut().unwrap(), &record);
                     if lengths(log.files_mut()).len() > segments {
                         count(self.counts, "rollovers");
@@ -296,10 +352,17 @@ impl Chain<'_> {
                         return true;
                     }
                 }
-                Err(StorageFailed { cause, .. }) => {
-                    let injected = log.files_mut().process().failed().is_some();
-                    if injected && matches!(cause, Cause::Operation(Operation::Sync, _)) {
-                        self.rewrite = Rewrite::SyncFailed;
+                Err(error) => {
+                    // Rule K2. After a crash the disk does nothing, so only an injected error
+                    // shows whether an operation was tried.
+                    let again = log.store(*hard_state, rest);
+                    assert_eq!(again, Err(error.clone()), "{}: rule K2", self.at());
+                    if let Some(failed) = log.files_mut().process().failed() {
+                        assert!(!failed.after.files, "{}: rule K2", self.at());
+                        count(self.counts, "stores refused after an error");
+                        if matches!(error.cause, Cause::Operation(Operation::Sync, _)) {
+                            self.rewrite = Rewrite::SyncFailed;
+                        }
                     }
                     self.in_progress = Some(record);
                     return false;
@@ -403,14 +466,15 @@ impl Chain<'_> {
                 self.disk = disk;
                 agrees_with_creation(&unchanged, &refusal);
                 let run_it = refusal.first_line("node").contains("run it");
+                let create_again = self.promised.is_none() && run_it;
                 assert!(
-                    self.rules == Rules::Windows || (self.promised.is_none() && run_it),
+                    create_again || self.may_refuse(refusal.reason.code()),
                     "{}: expected a start with {:?}, found {}",
                     self.at(),
                     self.promised,
                     refusal.report("node")
                 );
-                if self.promised.is_none() && run_it {
+                if create_again {
                     self.create();
                     return Next::Round;
                 }
@@ -429,7 +493,11 @@ impl Chain<'_> {
     }
 
     fn run(&mut self) {
-        self.create();
+        if self.rules == Rules::Windows && self.below(2) == 0 {
+            self.create_durably();
+        } else {
+            self.create();
+        }
         let rounds = 4 + self.below(9);
         // Every eighth chain is steered, from some round on.
         let steered_from = self.seed.is_multiple_of(8).then(|| 1 + self.below(3));
@@ -447,6 +515,7 @@ impl Chain<'_> {
                 return;
             }
         }
+        count(self.counts, "chains that reach their last round");
         self.round(Steer::Check);
     }
 }
@@ -475,6 +544,7 @@ fn chains(rules: Rules) {
             in_progress: None,
             rewrite: Rewrite::No,
             commands: 0,
+            names_kept: false,
             counts: &mut counts,
         };
         chain.run();
