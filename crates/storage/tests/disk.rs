@@ -316,3 +316,64 @@ fn the_same_choices_give_the_same_bytes() {
     }
     assert!((1..FAILURES).any(|number| result(number) != result(0)));
 }
+
+#[test]
+fn a_deletion_without_a_folder_sync_can_be_undone() {
+    let mut disk = disk_with(b"abc");
+    disk.delete("a").unwrap();
+    assert_eq!(
+        outcomes(&disk),
+        BTreeSet::from([None, Some(b"abc".to_vec())])
+    );
+    disk.sync_folder().unwrap();
+    assert_eq!(outcomes(&disk), BTreeSet::from([None]));
+}
+
+#[test]
+fn a_lost_folder_is_empty_when_it_is_made_again() {
+    let mut disk = Disk::new(Rules::Posix);
+    disk.make_folder().unwrap();
+    disk.create("a").unwrap();
+    disk.write("a", 0, b"abc").unwrap();
+    disk.sync("a").unwrap();
+    disk.sync_folder().unwrap();
+    let mut lost = 0;
+    for number in 0..FAILURES {
+        let mut disk = disk.clone();
+        power_failure(&mut disk, number);
+        if disk.list().is_err() {
+            lost += 1;
+            disk.make_folder().unwrap();
+            assert_eq!(disk.list().unwrap(), [], "power failure {number}");
+        }
+    }
+    assert!(lost > 0);
+}
+
+#[test]
+fn a_failed_parent_sync_is_never_made_up_for() {
+    let mut disk = Disk::new(Rules::Posix);
+    disk.make_folder().unwrap();
+    fail_next(&mut disk, ALL);
+    assert!(disk.sync_parent().is_err());
+    assert_eq!(disk.sync_parent(), Ok(FolderSync::Done));
+    let gone: BTreeSet<bool> = (0..FAILURES)
+        .map(|number| {
+            let mut disk = disk.clone();
+            power_failure(&mut disk, number);
+            disk.list().is_err()
+        })
+        .collect();
+    assert_eq!(gone, BTreeSet::from([false, true]));
+}
+
+#[test]
+fn a_crash_at_a_deletion_deletes_or_not() {
+    for (part, left) in [(NOTHING, true), (ALL, false)] {
+        let mut disk = disk_with(b"abc");
+        crash_next(&mut disk, part);
+        assert!(disk.delete("a").is_err());
+        disk.kill();
+        assert_eq!(disk.read("a").is_ok(), left, "{part}");
+    }
+}

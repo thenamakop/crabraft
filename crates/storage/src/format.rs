@@ -9,7 +9,7 @@ use crate::record::SnapshotKind;
 
 /// The largest record.
 pub const MAX_RECORD_BYTES: u64 = 4 << 20;
-/// The most that the entries of one record can be, the value for `max_batch_bytes`.
+/// The most that the entries of one record can count, and the largest `record_bytes`.
 pub const MOST_ENTRY_BYTES: u64 = MAX_RECORD_BYTES - ENVELOPE_OVERHEAD;
 #[expect(
     clippy::disallowed_macros,
@@ -519,6 +519,34 @@ mod tests {
         let entry = u64::try_from(record.len() - FIXED - 1).unwrap();
         assert!(entry <= counted, "{entry} bytes, counted as {counted}");
         assert!(entry > MAX_COMMAND_BYTES);
+    }
+
+    /// Raft design 4: a record whose entries count exactly [`MOST_ENTRY_BYTES`] fits, with a few
+    /// large entries and with very many small ones.
+    #[test]
+    fn a_record_full_of_entries_fits() {
+        const MIB: usize = 1 << 20;
+        let few = [vec![MIB; 3], vec![1_047_296]].concat();
+        for sizes in [few, vec![1; 64_512]] {
+            let entries: Vec<Entry> = sizes
+                .iter()
+                .map(|&size| entry(u64::MAX, u64::MAX, Payload::Command(vec![0; size])))
+                .collect();
+            let counted: u64 = entries.iter().map(Entry::counted_bytes).sum();
+            assert_eq!(counted, MOST_ENTRY_BYTES);
+            let alone: usize = entries
+                .iter()
+                .map(|entry| postcard::to_allocvec(entry).unwrap().len())
+                .sum();
+            let largest = place(u64::MAX, u64::MAX, u64::MAX);
+            let hard_state = state(u64::MAX, Some(u64::MAX));
+            let record = encode(largest, hard_state, &Content::Entries(entries)).unwrap();
+            let envelope = u64::try_from(record.len() - alone).unwrap();
+            assert!(
+                envelope <= ENVELOPE_OVERHEAD,
+                "{envelope} bytes of envelope"
+            );
+        }
     }
 
     #[test]
