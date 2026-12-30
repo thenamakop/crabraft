@@ -54,6 +54,7 @@ pub struct Log<F> {
     tip: Tip,
     hard_state: HardState,
     failed: Option<StorageFailed>,
+    reported: Vec<StorageFailed>,
 }
 
 fn done<T>(
@@ -76,8 +77,22 @@ fn wide(len: usize) -> u64 {
     u64::try_from(len).unwrap_or(u64::MAX)
 }
 
-/// Step two of recovery, in the order of Raft design 13.7.
-fn repair(files: &mut impl Files, tip: &Tip, repair: &Repair) -> Result<(), StorageFailed> {
+/// Step two of recovery, in the order of Raft design 13.7. Gives the failures of step 5, which
+/// change nothing.
+fn repair(
+    files: &mut impl Files,
+    tip: &Tip,
+    repair: &Repair,
+) -> Result<Vec<StorageFailed>, StorageFailed> {
+    // The leftover of a rollover is emptied and synced before it is deleted: Windows gives a
+    // deletion no durability, and an old file that came back must not have a valid header.
+    if let Some(leftover) = repair.leftover {
+        let name = segment_name(leftover);
+        done(files.set_len(&name, 0), Operation::SetLen, &name)?;
+        done(files.sync(&name), Operation::Sync, &name)?;
+        done(files.delete(&name), Operation::Delete, &name)?;
+        done(files.sync_folder(), Operation::SyncFolder, &name)?;
+    }
     let last = segment_name(tip.segment);
     if repair.tail {
         done(files.set_len(&last, tip.end), Operation::SetLen, &last)?;
@@ -96,7 +111,18 @@ fn repair(files: &mut impl Files, tip: &Tip, repair: &Repair) -> Result<(), Stor
     if repair.tail && written.segment != tip.segment {
         done(files.sync(&last), Operation::Sync, &last)?;
     }
-    Ok(())
+    Ok(delete_unneeded(files, repair))
+}
+
+/// Step 5. The segments go from the oldest up and end at the first failure, so that the ones
+/// that stay are still below a gap.
+fn delete_unneeded(files: &mut impl Files, repair: &Repair) -> Vec<StorageFailed> {
+    let mut delete = |name: &str| done(files.delete(name), Operation::Delete, name);
+    let mut old = repair.old_segments.iter();
+    let segment = old.find_map(|&id| delete(&segment_name(id)).err());
+    let snapshots = repair.unused_snapshots.iter();
+    let snapshots = snapshots.filter_map(|name| delete(name).err());
+    segment.into_iter().chain(snapshots).collect()
 }
 
 impl<F: Files> Log<F> {
@@ -114,13 +140,10 @@ impl<F: Files> Log<F> {
             Ok(found) => found,
             Err(refusal) => return Err((OpenError::Refused(Box::new(refusal)), files)),
         };
-        // A node never writes behind a leftover.
-        if found.repair.leftover.is_some() {
-            return Err((OpenError::Unrepaired, files));
-        }
-        if let Err(failed) = repair(&mut files, &found.tip, &found.repair) {
-            return Err((OpenError::Failed(failed), files));
-        }
+        let reported = match repair(&mut files, &found.tip, &found.repair) {
+            Ok(reported) => reported,
+            Err(failed) => return Err((OpenError::Failed(failed), files)),
+        };
         let log = Self {
             files,
             identity: identity.clone(),
@@ -131,6 +154,7 @@ impl<F: Files> Log<F> {
                 vote: found.restored.vote,
             },
             failed: None,
+            reported,
         };
         Ok((log, found.restored))
     }
@@ -155,6 +179,12 @@ impl<F: Files> Log<F> {
             self.failed = Some(error.clone());
         }
         result
+    }
+
+    /// What the start couldn't delete. None of it stops the node.
+    #[must_use]
+    pub fn reported(&self) -> &[StorageFailed] {
+        &self.reported
     }
 
     /// The files, to plan a crash in a test.

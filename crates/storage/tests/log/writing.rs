@@ -444,10 +444,7 @@ fn not_opened(disk: Disk) -> OpenError {
 }
 
 #[test]
-fn a_log_that_needs_a_repair_is_not_opened() {
-    let mut leftover = base();
-    leftover.files.insert(segment(2), Vec::new());
-    assert_eq!(not_opened(leftover.disk()), OpenError::Unrepaired);
+fn a_refused_start_gives_the_files_back() {
     let refused = not_opened(Folder::default().disk());
     assert!(matches!(refused, OpenError::Refused(refusal) if refusal.reason.code() == "F1"));
 }

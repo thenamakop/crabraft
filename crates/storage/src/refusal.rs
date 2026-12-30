@@ -211,10 +211,6 @@ pub enum OpenError {
     /// The repair of a start failed. The node stops as after any failed write (rule K2).
     #[error(transparent)]
     Failed(StorageFailed),
-    /// The log ends in a way that a restart has to repair first.
-    // TODO: goes when step two of recovery exists.
-    #[error("the end of the log has to be repaired")]
-    Unrepaired,
 }
 
 /// Storage failed. The node stops, and nothing is tried again (rule K2).

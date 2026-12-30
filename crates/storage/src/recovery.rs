@@ -60,6 +60,10 @@ pub(crate) struct Repair {
     /// Bytes stand behind the last record of the last segment.
     pub tail: bool,
     pub written: Written,
+    /// Segments below a gap, the oldest first.
+    pub old_segments: Vec<u64>,
+    /// Snapshot files that the log doesn't refer to.
+    pub unused_snapshots: Vec<String>,
 }
 
 /// The record that was written last, which is written again (rule K3). A header behind a link
@@ -84,6 +88,14 @@ fn segment_id(name: &str) -> Option<u64> {
     let digits = name.strip_prefix("segment-")?.strip_suffix(".wal")?;
     let id = u64::from_str_radix(digits, 16).ok()?;
     (id >= 1 && segment_name(id) == name).then_some(id)
+}
+
+fn is_snapshot(name: &str) -> bool {
+    let digits = name
+        .strip_prefix("snapshot-")
+        .and_then(|rest| rest.strip_suffix(".snap"));
+    let number = digits.and_then(|digits| u64::from_str_radix(digits, 16).ok());
+    number.is_some_and(|number| snapshot_name(number) == name)
 }
 
 fn wide(n: usize) -> u64 {
@@ -517,6 +529,8 @@ impl Reading<'_> {
             leftover,
             tail,
             written: self.written,
+            old_segments: Vec::new(),
+            unused_snapshots: Vec::new(),
         };
         Ok(Found {
             restored: self.state.restored,
@@ -606,7 +620,18 @@ pub fn recover(files: &impl Files, identity: &Identity) -> Result<Found, Refusal
             }
         }
     };
-    reading.finish(files, segment, end, tail, leftover)
+    let mut found = reading.finish(files, segment, end, tail, leftover)?;
+    found.repair.old_segments = segments.range(..first).copied().collect();
+    let used = found
+        .tip
+        .snapshot
+        .map(|reference| snapshot_name(reference.file));
+    found.repair.unused_snapshots = listed
+        .into_iter()
+        .map(|file| file.name)
+        .filter(|name| is_snapshot(name) && used.as_ref() != Some(name))
+        .collect();
+    Ok(found)
 }
 
 /// The lock, then step one (rule K10). The log is read without a lock only if `LOCK` is
