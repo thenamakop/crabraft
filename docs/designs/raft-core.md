@@ -900,7 +900,7 @@ The table shows the result after a killed process. After a power failure before 
 
 *Why the old segment 1 is deleted first.* A new file gets a new directory entry, which the folder sync of this attempt must write. If the old file were used again, a folder sync that failed in the first attempt might not be repeated by the system. Deleting it is safe, because N3 has shown that the file can't contain a vote.
 
-*The same problem with the folder itself.* If the sync of the **parent** fails in step 4, the next attempt would find the folder there and change nothing in the parent. So at the moment when this sync fails, the create command says: `couldn't make <folder> durable. Delete the folder, then run the create command again`. Only the create command prints this, and only then. A refused start never advises deleting a folder.
+*The same problem with the folder itself.* If the sync of the **parent** fails in step 4, the next attempt would find the folder there and change nothing in the parent. The sync of the **folder** has the same problem with `LOCK`: the next attempt finds it and doesn't create it again, so its name may never become durable, and after a power failure the node refuses with F2. So when either sync fails, the create command says: `couldn't make <folder> durable. Delete the folder, then run the create command again`. That is safe, because no created record exists yet. Only the create command prints this, and only then. A refused start never advises deleting a folder.
 
 **N3. When creation may be repeated:** only if the lock is free, and the folder holds nothing but `LOCK` and a segment 1 of at most H = 252 bytes without a valid created record. Either may be missing. The check comes before anything in the folder is created or deleted, so a refused creation changes nothing either. Anything else, or one byte more, is refused, even if every record in the file is unreadable.
 
@@ -1046,7 +1046,7 @@ Phase 4 turns this list into tests. At each point, the test does three things wh
 | CR8 | Write the created record | Torn: F4. Complete: starts | F4, or starts if the whole record reached the disk |
 | CR9 | Sync segment 1 | Starts | Before it: as CR8. After it: starts |
 
-On Windows there is no folder sync. After a power failure, F1, F2 and F4 are possible at every point, even after creation has reported success. After F2, creating again is refused: the log is complete, and the message says what to do.
+On Windows there is no folder sync. After a power failure, F1 and F4 are possible at every point, even after creation has reported success. F2 needs a complete log, so it is possible only once the created record is written (CR8), also after success. After F2, creating again is refused: the log is complete, and the message says what to do.
 
 More tests belong to this list. *A refused start changes nothing:* for every reason F1 to F12, the test builds the situation from section 13.10, starts the node, and compares every byte of the folder before and after. *A deletion that doesn't survive:* after RE3, the test repeats the rollover, adds acknowledged records to the new k+1, and brings the emptied old file back in its place. The node must refuse (F7). *The last record is written again (K3):* the sync fails at WR2, at RO6 and at SN6, one test each. The process restarts without a power failure, the node acknowledges more records, and then the power fails. The node must start with everything it acknowledged. After RO6, the record to write again is the link in k, not the header of k+1.
 
