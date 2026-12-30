@@ -3,9 +3,9 @@
 fail-fast = false
 retries = 0
 
-# Shows the counts of what the property test and the sweep reached.
+# Shows the counts of what the property test, the sweep and the chains reached.
 [[profile.default.overrides]]
-filter = 'binary(random_messages) | binary(sweep)'
+filter = 'binary(random_messages) | binary(sweep) | test(/^chains::random/)'
 success-output = "immediate"
 
 [profile.ci]
