@@ -17,6 +17,7 @@
 )]
 #![cfg_attr(test, allow(clippy::disallowed_macros))]
 
+mod create;
 pub mod disk;
 mod files;
 pub mod format;
@@ -28,6 +29,7 @@ mod record;
 mod recovery;
 mod refusal;
 
+pub use create::fingerprint;
 pub use files::{FileError, FileErrorKind, Files, FolderSync, LOCK, Listed};
 pub use log::{BadSettings, Log, LogSettings};
 pub use mem::{LogOp, MemLog, StorageError};

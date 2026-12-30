@@ -27,7 +27,7 @@ mod node;
 mod step;
 mod types;
 
-pub use config::{Config, ConfigError};
+pub use config::{Config, ConfigError, check_members};
 pub use error::{Error, StopReason};
 pub use message::{AppendOutcome, Body, Message, Round};
 pub use node::{Node, Progress, Ready, Role, Status};

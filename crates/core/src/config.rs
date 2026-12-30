@@ -46,20 +46,34 @@ pub enum ConfigError {
     BatchEntries,
 }
 
+/// The limits on a member list and on the node's own id. Creating a node checks them too.
+///
+/// # Errors
+/// The first limit that is broken.
+pub fn check_members(id: NodeId, members: &[NodeId]) -> Result<(), ConfigError> {
+    let pairs = || members.iter().zip(members.iter().skip(1));
+    first_broken(&[
+        (members.is_empty(), ConfigError::NoMembers),
+        (members.len() > MAX_MEMBERS, ConfigError::TooManyMembers),
+        (pairs().any(|(a, b)| a == b), ConfigError::DuplicateMember),
+        (pairs().any(|(a, b)| a > b), ConfigError::UnsortedMembers),
+        (!members.contains(&id), ConfigError::NotAMember),
+    ])
+}
+
+fn first_broken(limits: &[(bool, ConfigError)]) -> Result<(), ConfigError> {
+    limits
+        .iter()
+        .find(|(is_broken, _)| *is_broken)
+        .map_or(Ok(()), |&(_, error)| Err(error))
+}
+
 impl Config {
     pub(crate) fn check(&self) -> Result<(), ConfigError> {
-        let pairs = || self.members.iter().zip(self.members.iter().skip(1));
+        check_members(self.id, &self.members)?;
         let smallest = MAX_COMMAND_BYTES.saturating_add(ENTRY_OVERHEAD);
         let largest = MAX_FRAME_BYTES.saturating_sub(ENVELOPE_OVERHEAD);
-        let broken = [
-            (self.members.is_empty(), ConfigError::NoMembers),
-            (
-                self.members.len() > MAX_MEMBERS,
-                ConfigError::TooManyMembers,
-            ),
-            (pairs().any(|(a, b)| a == b), ConfigError::DuplicateMember),
-            (pairs().any(|(a, b)| a > b), ConfigError::UnsortedMembers),
-            (!self.members.contains(&self.id), ConfigError::NotAMember),
+        first_broken(&[
             (self.heartbeat_ticks == 0, ConfigError::HeartbeatTicks),
             (
                 self.election_ticks <= self.heartbeat_ticks.saturating_mul(2),
@@ -74,11 +88,7 @@ impl Config {
                 ConfigError::BatchBytesTooLarge,
             ),
             (self.max_batch_entries == 0, ConfigError::BatchEntries),
-        ];
-        broken
-            .iter()
-            .find(|(is_broken, _)| *is_broken)
-            .map_or(Ok(()), |&(_, error)| Err(error))
+        ])
     }
 }
 

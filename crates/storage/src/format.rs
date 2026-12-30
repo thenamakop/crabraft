@@ -20,7 +20,7 @@ const _: () = assert!(MAX_COMMAND_BYTES + ENTRY_OVERHEAD <= MOST_ENTRY_BYTES);
 /// The length of the fields that every record starts with.
 const FIXED: usize = 50;
 const MAGIC: [u8; 8] = *b"crabraft";
-const VERSION: u16 = 1;
+pub(crate) const VERSION: u16 = 1;
 
 /// Where a record is. It is stored in the record and covered by its checksum (rule K7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
