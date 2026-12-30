@@ -849,6 +849,7 @@ impl Sim {
             } else {
                 disk.disk_mut().kill();
             }
+            disk.ended();
             slot.disk = Some(disk);
         }
         slot.busy = false;
@@ -963,14 +964,26 @@ impl Sim {
         // `durable(n)` once more for every node, from the disk as it is now.
         let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
         for id in ids {
-            if let Some(durable) = self.watched(id).map(WatchedDisk::durable) {
-                let synced = [durable];
-                let event = self.trace.events().len() as u64;
-                // The row of the end has no start of a node.
-                let checked = self.checker.synced(id, &synced, Row::End, event);
-                self.judged(checked, 0)?;
-                if let [Ok(durable)] = synced {
+            let Some(disk) = self.watched(id) else {
+                continue;
+            };
+            match disk.durable() {
+                Ok(durable) => {
+                    // A node that is up has seen every sync, so a full reading finds what was
+                    // carried from one to the next (Sim 7.5).
+                    if self.status(id).is_some()
+                        && let Some(view) = self.checker.view(id)
+                    {
+                        let carried = "what was carried differs from a full reading";
+                        assert_eq!(*view.durable, durable, "{carried}, node {}", id.0);
+                    }
                     self.checker.recalculated(id, durable.into());
+                }
+                Err(refusal) => {
+                    let event = self.trace.events().len() as u64;
+                    let checked = self.checker.synced(id, &[Err(refusal)], Row::End, event);
+                    // The row of the end has no start of a node.
+                    self.judged(checked, 0)?;
                 }
             }
         }
@@ -1736,6 +1749,24 @@ mod tests {
         let slot = sim.nodes.get_mut(&voter).unwrap();
         slot.disk = Some(WatchedDisk::new(disk, identity));
         assert_eq!(broken(sim.check_all()), Property::OneVotePerTerm);
+    }
+
+    /// Sim 7.5: at every crash the whole log is read. A sync that was done and never
+    /// returned shows there, before a start repairs the log.
+    #[test]
+    fn a_crash_reads_the_whole_log() {
+        let (mut sim, leader, _, _) = led();
+        sim.crash(leader, false, 0);
+        let slot = sim.nodes.get_mut(&leader).unwrap();
+        assert_eq!(slot.disk.as_mut().unwrap().take_synced().len(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "differs from a full reading")]
+    fn a_durable_state_that_was_carried_wrong_is_found_at_the_end() {
+        let (mut sim, leader, _, _) = led();
+        sim.checker.recalculated(leader, Restored::default().into());
+        let _ = sim.check_all();
     }
 
     /// Changes a byte of the first record behind the new log, which later records follow. In

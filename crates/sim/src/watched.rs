@@ -117,6 +117,14 @@ impl WatchedDisk {
     }
 
     /// From here to [`WatchedDisk::end_start`] nothing that is written is a new record.
+    /// The process has ended: the whole log is read (Sim 7.5). The result waits with those of
+    /// the syncs, so that the checks see it before a start repairs the log.
+    pub fn ended(&mut self) {
+        self.base = None;
+        self.calculate(None);
+        self.base = None;
+    }
+
     pub fn begin_start(&mut self) {
         self.starting = true;
         self.writing = None;

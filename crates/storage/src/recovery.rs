@@ -570,8 +570,9 @@ impl Reading<'_> {
 impl Found {
     /// Takes into what was found the record in `bytes`, written at `at` of the file `name` and
     /// durable now, if it is the next one of the log, has entries and follows from the records
-    /// before it. Then this is what [`recover`] finds with it (Sim 7.5). Anything else changes
-    /// nothing, and only a reading of the whole log can say what it is.
+    /// before it. Then `restored` and the end of the log are what [`recover`] finds with it
+    /// (Sim 7.5), and the repair stays the one from before. Anything else changes nothing, and
+    /// only a reading of the whole log can say what it is.
     pub fn follow(&mut self, name: &str, at: u64, bytes: &[u8]) -> bool {
         let tip = self.tip;
         // Bytes behind the last record, or a segment behind the last one, could be read with it.
