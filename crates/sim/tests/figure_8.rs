@@ -18,12 +18,12 @@
 use crabraft_core::{Body, Entry, HardState, LogIndex, Message, NodeId, Payload, Role, Term};
 use crabraft_sim::Sim;
 use crabraft_sim::settings::{Settings, TICK};
-use crabraft_storage::{Body as Stored, MemLog, Record, SnapshotKind, replay};
+use crabraft_storage::{Body as Stored, Record, SnapshotKind};
 
 const SEED: u64 = 12345;
 
-/// One node's disk: a snapshot that covers `1:1` (a no-op entry).
-fn log_with_snapshot(term: Term) -> MemLog {
+/// One node's log: a snapshot that covers `1:1` (a no-op entry).
+fn records_with_snapshot(term: Term) -> Vec<Record> {
     let hard_state = HardState { term, vote: None };
     let body = Stored::Snapshot {
         meta: crabraft_core::SnapshotMeta {
@@ -32,10 +32,7 @@ fn log_with_snapshot(term: Term) -> MemLog {
         },
         kind: SnapshotKind::Install,
     };
-    let mut log = MemLog::default();
-    log.write(Record { hard_state, body }).unwrap();
-    log.sync().unwrap();
-    log
+    vec![Record { hard_state, body }]
 }
 
 /// Runs until the deadline and says what it never reached.
@@ -47,7 +44,7 @@ fn until(sim: &mut Sim, ticks: u64, what: &str, done: impl Fn(&Sim) -> bool) {
 
 /// The log that a start of this node would find, as (index, term), the snapshot first.
 fn log_of(sim: &Sim, node: NodeId) -> Vec<(u64, u64)> {
-    let found = replay(sim.disk(node).expect("node disk exists").records());
+    let found = sim.found(node).expect("there is such a node");
     let first = (found.snapshot.index.0, found.snapshot.term.0);
     let entries = found.entries.iter().map(|e| (e.index.0, e.term.0));
     std::iter::once(first).chain(entries).collect()
@@ -78,8 +75,8 @@ fn build_sim() -> Sim {
     // well after S1 has already won term 2 and appended its no-op.
     settings.first_ticks = vec![1, 10000, 10000, 10000, 10000];
 
-    let logs = (0..5).map(|_| log_with_snapshot(Term(1))).collect();
-    Sim::with_logs(SEED, settings, logs).unwrap()
+    let logs = (0..5).map(|_| records_with_snapshot(Term(1))).collect();
+    Sim::with_records(SEED, settings, logs).unwrap()
 }
 
 /// Steps a to c of §10.2, checking after each that the five logs equal the
@@ -389,13 +386,10 @@ fn a_new_leader_commits_an_old_entry_without_a_client() {
             payload: Payload::Command(vec![7]),
         };
         let body = Stored::Entries(vec![entry]);
-        let mut log = MemLog::default();
-        log.write(Record { hard_state, body }).unwrap();
-        log.sync().unwrap();
-        log
+        vec![Record { hard_state, body }]
     };
     let logs = vec![old(), old(), old()];
-    let mut sim = Sim::with_logs(SEED, Settings::script(3), logs).unwrap();
+    let mut sim = Sim::with_records(SEED, Settings::script(3), logs).unwrap();
     until(&mut sim, 100, "a leader", |s| s.leader().is_some());
     let leader = sim.leader().unwrap();
     assert_eq!(sim.status(leader).unwrap().commit, LogIndex(0));

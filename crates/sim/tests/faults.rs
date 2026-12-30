@@ -5,14 +5,14 @@
 
 use std::collections::BTreeSet;
 
-use crabraft_core::{Config, ENTRY_OVERHEAD, MAX_COMMAND_BYTES, NodeId};
+use crabraft_core::{Config, ENTRY_OVERHEAD, MAX_COMMAND_BYTES, NodeId, Restored};
 use crabraft_node::Answer;
 use crabraft_sim::Sim;
 use crabraft_sim::rng::{Draws, below, draws, entry_stream};
 use crabraft_sim::schedule::{Entry, Fault, Shape, Target};
 use crabraft_sim::settings::{Settings, TICK};
 use crabraft_sim::trace::{Event, Way};
-use crabraft_storage::{MemLog, Operation};
+use crabraft_storage::Operation;
 
 const SEED: u64 = 7;
 /// By then a calm run has a leader and sends a heartbeat every tick.
@@ -650,10 +650,9 @@ fn crashes(sim: &Sim) -> Vec<Crashed> {
         .collect()
 }
 
-/// The synced records of a node, and all of them.
-fn records(sim: &Sim, node: NodeId) -> (usize, usize) {
-    let disk = sim.disk(node).unwrap();
-    (disk.synced().len(), disk.records().count())
+/// What a power failure would leave of a node, and what a start would find now.
+fn kept(sim: &Sim, node: NodeId) -> (Restored, Restored) {
+    (sim.durable(node).unwrap(), sim.found(node).unwrap())
 }
 
 /// The answers, each with the number of its event.
@@ -674,20 +673,24 @@ fn a_killed_process_keeps_its_unsynced_record() {
     let entry = crash(number_with(false, false), 0, node, false, 2, 5);
     let mut sim = run(vec![entry], store);
     assert_eq!(sim.status(node), None);
-    assert_eq!(records(&sim, node), (0, 1));
+    let (durable, found) = kept(&sim, node);
+    assert_eq!(durable, Restored::default());
+    assert_ne!(found, durable, "the record is written and not synced");
     assert_eq!(crashes(&sim)[0].operation, Some((3, Operation::Sync)));
     sim.run_until(store + 5 * TICK, |_| false).unwrap();
     assert!(sim.status(node).is_some());
-    assert_eq!(records(&sim, node).0, 1);
+    assert_eq!(sim.durable(node), Some(found), "the start has synced it");
 }
 
 #[test]
 fn a_power_failure_can_drop_it() {
     let (node, store) = first_store();
-    for (keep, left) in [(false, (0, 0)), (true, (1, 1))] {
+    for keep in [false, true] {
         let entry = crash(number_with(false, keep), 0, node, true, 2, 5);
         let sim = run(vec![entry], store);
-        assert_eq!(records(&sim, node), left, "keep {keep}");
+        let (durable, found) = kept(&sim, node);
+        assert_eq!(durable, found, "keep {keep}");
+        assert_eq!(durable != Restored::default(), keep, "keep {keep}");
     }
 }
 
@@ -832,8 +835,7 @@ fn a_restart_takes_its_seed_from_the_entry() {
             max_batch_bytes: MAX_COMMAND_BYTES + ENTRY_OVERHEAD,
             max_batch_entries: 1024,
         };
-        let restored = crabraft_storage::replay(MemLog::default().synced());
-        let core = crabraft_core::Node::new(config, restored, core_seed).unwrap();
+        let core = crabraft_core::Node::new(config, Restored::default(), core_seed).unwrap();
         core.status().timeout
     };
     let expected = [5, 9].map(|number| timeout(entry_stream(SEED, number).0));

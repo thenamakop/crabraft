@@ -10,14 +10,14 @@ use crabraft_node::{Fed, Input};
 use crabraft_sim::Sim;
 use crabraft_sim::settings::{Settings, TICK};
 use crabraft_sim::trace::Event;
-use crabraft_storage::{Body as Stored, MemLog, Record};
+use crabraft_storage::{Body as Stored, Record};
 
 const SEED: u64 = 7;
 const LEADER: NodeId = NodeId(1);
 const FOLLOWER: NodeId = NodeId(2);
 
-/// A log in term 2 whose entries have these terms, from index 1.
-fn log(terms: &[u64]) -> MemLog {
+/// Records in term 2 whose entries have these terms, from index 1.
+fn records(terms: &[u64]) -> Vec<Record> {
     let entries = terms
         .iter()
         .zip(1..)
@@ -32,10 +32,7 @@ fn log(terms: &[u64]) -> MemLog {
         vote: None,
     };
     let body = Stored::Entries(entries);
-    let mut log = MemLog::default();
-    log.write(Record { hard_state, body }).unwrap();
-    log.sync().unwrap();
-    log
+    vec![Record { hard_state, body }]
 }
 
 /// Three nodes with these logs. Only node 1 campaigns, so it leads term 3.
@@ -47,7 +44,7 @@ fn cluster(logs: [&[u64]; 3]) -> Sim {
     settings.heartbeat_ticks = 6;
     settings.election_ticks = 40;
     settings.first_ticks = vec![TICK, 1000 * TICK, 1000 * TICK];
-    Sim::with_logs(SEED, settings, logs.map(log).to_vec()).unwrap()
+    Sim::with_records(SEED, settings, logs.map(records).to_vec()).unwrap()
 }
 
 /// Runs until the condition holds, which it must within 200 ticks.

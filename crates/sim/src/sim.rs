@@ -5,10 +5,11 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crabraft_core::{
-    Config, ENTRY_OVERHEAD, MAX_COMMAND_BYTES, Message, NodeId, Payload, Reason, Role, Status, Term,
+    Config, ENTRY_OVERHEAD, MAX_COMMAND_BYTES, Message, NodeId, Payload, Reason, Restored, Role,
+    Status, Term,
 };
 use crabraft_node::{Answer, Ended, Exit, Fed, Input, Node, RequestId, Step, create};
-use crabraft_storage::{Crashed, MemLog, Operation, Planned, Process};
+use crabraft_storage::{Crashed, MemLog, Operation, Planned, Process, Record as Stored, replay};
 
 use crate::Outcome;
 use crate::checks::{Checked, Checker, Property, Violation};
@@ -257,7 +258,7 @@ impl Sim {
         settings: Settings,
         schedule: Vec<Entry>,
         core_seeds: impl Fn(NodeId) -> u64,
-        logs: Vec<MemLog>,
+        records: Vec<Vec<Stored>>,
     ) -> Result<Self, Failure> {
         settings.check()?;
         schedule::check(&schedule, settings.nodes)?;
@@ -299,7 +300,7 @@ impl Sim {
         };
         sim.write(begin);
         let ids = (1..=sim.settings.nodes).map(NodeId);
-        let mut logs = logs.into_iter();
+        let mut logs = records.into_iter().map(log_holding);
         for (id, first_tick) in ids.zip(sim.settings.first_ticks.clone()) {
             let slot = Slot {
                 node: None,
@@ -383,6 +384,18 @@ impl Sim {
     #[must_use]
     pub fn record(&self) -> &Record {
         self.checker.record()
+    }
+
+    /// What a start of this node would find now, also what is written and not synced.
+    #[must_use]
+    pub fn found(&self, node: NodeId) -> Option<Restored> {
+        Some(replay(self.disk(node)?.records()))
+    }
+
+    /// What a power failure would certainly leave of this node.
+    #[must_use]
+    pub fn durable(&self, node: NodeId) -> Option<Restored> {
+        Some(replay(self.disk(node)?.synced()))
     }
 
     /// The disk of a node, also while the node is down.
@@ -674,12 +687,23 @@ impl Sim {
         Ok(request)
     }
 
-    /// Starts from these logs, one for each node in the order of the ids. For scripts.
+    /// Starts from logs that hold these records, one list for each node in the order of the
+    /// ids. For scripts.
     ///
     /// # Errors
     /// Refused settings, or a node that does not start.
-    pub fn with_logs(seed: u64, settings: Settings, logs: Vec<MemLog>) -> Result<Self, Failure> {
-        Self::build(seed, settings, Vec::new(), |id| core_seed(seed, id), logs)
+    pub fn with_records(
+        seed: u64,
+        settings: Settings,
+        records: Vec<Vec<Stored>>,
+    ) -> Result<Self, Failure> {
+        Self::build(
+            seed,
+            settings,
+            Vec::new(),
+            |id| core_seed(seed, id),
+            records,
+        )
     }
 
     /// From now on no message travels from `from` to `to`. A script's own cut.
@@ -1273,6 +1297,17 @@ impl Sim {
             });
         }
     }
+}
+
+/// A log with these records, all synced.
+fn log_holding(records: Vec<Stored>) -> MemLog {
+    let mut log = create();
+    for record in records {
+        log.write(record)
+            .and_then(|()| log.sync())
+            .expect("a new log takes any record");
+    }
+    log
 }
 
 fn summary(node: &Node) -> Summary {

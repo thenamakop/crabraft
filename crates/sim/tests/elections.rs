@@ -5,35 +5,32 @@ use crabraft_node::{Fed, Input};
 use crabraft_sim::Sim;
 use crabraft_sim::settings::{Settings, TICK};
 use crabraft_sim::trace::Event;
-use crabraft_storage::{Body as Stored, MemLog, Operation, Record};
+use crabraft_storage::{Body as Stored, Operation, Record};
 
 const SEED: u64 = 7;
 /// A first tick so late that the node only answers during a script.
 const LATE: u64 = 1000;
 
-/// A log that leaves its node in this term, without entries.
-fn log(term: u64) -> MemLog {
-    log_with(term, Vec::new())
+/// Records that leave their node in this term, without entries.
+fn records(term: u64) -> Vec<Record> {
+    records_with(term, Vec::new())
 }
 
-fn log_with(term: u64, entries: Vec<Entry>) -> MemLog {
+fn records_with(term: u64, entries: Vec<Entry>) -> Vec<Record> {
     let hard_state = HardState {
         term: Term(term),
         vote: None,
     };
     let body = Stored::Entries(entries);
-    let mut log = MemLog::default();
-    log.write(Record { hard_state, body }).unwrap();
-    log.sync().unwrap();
-    log
+    vec![Record { hard_state, body }]
 }
 
 /// One node for each first tick, in the term at the same place.
 fn cluster(first_ticks: &[u64], terms: &[u64]) -> Sim {
     let mut settings = Settings::script(first_ticks.len() as u64);
     settings.first_ticks = first_ticks.iter().map(|ticks| ticks * TICK).collect();
-    let logs = terms.iter().map(|&term| log(term)).collect();
-    Sim::with_logs(SEED, settings, logs).unwrap()
+    let logs = terms.iter().map(|&term| records(term)).collect();
+    Sim::with_records(SEED, settings, logs).unwrap()
 }
 
 /// Three nodes in these terms, with `PreVote` and `CheckQuorum` where `switch` says so.
@@ -41,7 +38,7 @@ fn switched(first_ticks: [u64; 3], terms: [u64; 3], switch: [bool; 3]) -> Sim {
     let mut settings = Settings::script(3);
     settings.first_ticks = first_ticks.map(|ticks| ticks * TICK).to_vec();
     settings.switch = switch.to_vec();
-    Sim::with_logs(SEED, settings, terms.map(log).to_vec()).unwrap()
+    Sim::with_records(SEED, settings, terms.map(records).to_vec()).unwrap()
 }
 
 /// Runs until the condition holds, which it must within `ticks`.
@@ -354,8 +351,8 @@ fn a_node_without_the_switch_still_answers_a_pre_vote() {
     let mut settings = Settings::script(3);
     settings.first_ticks = vec![TICK; 3];
     settings.switch = vec![true, false, false];
-    let logs = vec![log_with(1, vec![entry]), log(1), log(1)];
-    let mut sim = Sim::with_logs(SEED, settings, logs).unwrap();
+    let logs = vec![records_with(1, vec![entry]), records(1), records(1)];
+    let mut sim = Sim::with_records(SEED, settings, logs).unwrap();
     cut_both(&mut sim, 1, 3);
     cut_both(&mut sim, 2, 3);
     until(&mut sim, 200, "node 1 leads", |sim| {
