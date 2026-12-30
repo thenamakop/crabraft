@@ -107,6 +107,16 @@ impl Folder {
         replay(&self.records)
     }
 
+    /// How many records were added.
+    pub fn count(&self) -> usize {
+        self.records.len()
+    }
+
+    /// The state that the first `count` records give.
+    pub fn restored_after(&self, count: usize) -> Restored {
+        replay(&self.records[..count])
+    }
+
     /// The length of a segment, 0 if there is none.
     pub fn len(&self, id: u64) -> usize {
         self.files.get(&segment(id)).map_or(0, Vec::len)

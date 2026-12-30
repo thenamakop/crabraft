@@ -117,6 +117,7 @@ dependencies = [
  "crabraft-core",
  "crc32c",
  "postcard",
+ "proptest",
  "rand_chacha",
  "thiserror",
 ]

@@ -7,6 +7,7 @@
     reason = "tests assert, the real folders need to be cleared, built and read, and a refusal is large"
 )]
 
+mod damage;
 mod folders;
 mod recovery;
 mod refusals;
