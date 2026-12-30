@@ -1101,6 +1101,7 @@ If the simulator compared only the current logs, a crash or a snapshot could rem
 | **Stored state** | Term, vote, snapshot position and log of n equal `durable(n)` | Directly before every `advance`. In `advance` itself, a node without peers can become leader and append its no-op |
 | **Session order** | When n applies a write of client c with number k at index i. If it was executed: k is higher than every number of c that was executed at a lower index, according to `session`. If `session[i]` already exists: client, number, "executed or not" and answer are the same | At every apply |
 | **Restart** | After a start of n: term, vote, snapshot position and log equal the last `durable(n)` from before the node ended, or that state with the one record that was being written (K4). If n ends again during recovery, both stay allowed | After every start except the first |
+| **Recoverable** | The first step of recovery on `durable(n)` doesn't refuse | After every sync, except during creation |
 | **Read freshness** | When a read is answered: `sm_applied(n)` is at least the highest index in `committed` at the moment when the read arrived | At every answer |
 
 The promises of section 7.3:
@@ -1214,7 +1215,7 @@ Each mutant is one change to code that is otherwise right. *Must be caught by* n
 | M9 | 10.3: use our last index instead of `covered` | A leftover entry and a message that doesn't reach it | Commit order, then State Machine Safety | Script and sweep |
 | M10 | 12.1: the round of a read is the last round, without + 1 | A leader that was confirmed, paused, replaced, and gets a read right after it wakes up. The read is answered in the next `Ready`, because its round is already confirmed | Read freshness, checker | **Script** (paused leader) |
 | M11 | The snapshot is written without the session table | A duplicate after an install or a restart | State Machine Safety (checksum of the state), checker | Script and sweep, Phase 8 |
-| M12 | 13.7: leave out step 3, keep step 4 | A failed sync at WR2 or RO6, a restart, an acknowledgement. A kill alone isn't enough: the pages are still unwritten, so the sync works | C1 | Script |
+| M12 | 13.7: leave out step 3, keep step 4 | A failed sync at WR2 or RO6, a restart, an acknowledgement. A kill alone isn't enough: the pages are still unwritten, so the sync works | *Stored state*, at the start | Script |
 | M13 | 13.6 and 13.7: cut the broken tail before point 7 is checked | A used node with everything from the created record on damaged | Comparison of all bytes before and after a refused start | Script |
 | M14 | 12.1: the read index is the commit index | A new leader gets a read before its no-op is committed, and a majority answers the round of the read **without having stored the no-op**: the batch with the no-op is lost, and a later heartbeat arrives. If the no-op arrives with that round, it is committed in the same step, and the mutant gives the right answer | Read freshness, checker | Script and sweep |
 | M15 | 8.2: remove condition 2 | A candidate without a committed entry, with the switch off or mixed. With the switch on everywhere, the pre-vote usually stops it first | Leader Completeness | Sweep |

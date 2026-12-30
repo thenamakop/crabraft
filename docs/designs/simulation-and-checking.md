@@ -542,7 +542,7 @@ A run passes if none of the following happens. A normal run ends at the first fa
 | The core answers *malformed* or *impossible* (Raft design 6.2) | Run fails | The test puts one message of each kind into the network |
 | The core stops because safety is broken (exit code 22) | Run fails, the node isn't restarted | The test sends a leader an `AppendEntries` of its own term |
 | A node ends with a storage error (exit code 21), and none was injected at that operation | Run fails | The disk returns an error that isn't in the schedule |
-| A node uses the disk, sends or answers after an injected error, apart from the exception in section 7.4 | Run fails | A hand-made list of operations that goes on after the error |
+| A node uses the disk, sends or answers after an injected error, apart from the exception in section 7.4 | Run fails. Judged after the checks of the first step that isn't *Store*, or when the node ends, or at the end of the run, so that C1 names a record that isn't durable first | A hand-made list of operations that goes on after the error |
 | A node refuses to start (exit code 20) | Run fails | One byte of a synced segment is changed before a restart |
 | A panic, in any code | Run fails, with the replay line | A run that panics on purpose |
 | The maximum number of events is reached | Run fails | A maximum of 10 events |
