@@ -10,8 +10,11 @@ rust-version = "1.99"
 repository = "https://github.com/thenamakop/crabraft"
 
 [workspace.dependencies]
+crc32c = "0.6.9"
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 rand_chacha = { version = "0.10.1", default-features = false }
+serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive"] }
 thiserror = { version = "2", default-features = false }
 twox-hash = { version = "2.1.5", default-features = false, features = ["xxhash64"] }
 

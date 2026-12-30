@@ -1,12 +1,12 @@
 //! The settings of one run (Sim 6.4). All of them are drawn from the start, also those that a
 //! later part of the simulator uses, so that adding it changes no other draw.
 
+use crabraft_storage::format::MOST_ENTRY_BYTES;
+
 use crate::rng::{SETTINGS, below, stream};
 
 /// Units of virtual time in a normal tick (Sim 4.1).
 pub const TICK: u64 = 1000;
-/// The largest `record_bytes`: what one log record holds beside its envelope (Raft design 4).
-pub const MAX_RECORD_BYTES: u64 = (4 << 20) - crabraft_core::ENVELOPE_OVERHEAD;
 const MOST_NODES: usize = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,7 +60,7 @@ impl Settings {
             election_ticks: 8,
             max_batch_entries: 64,
             segment_bytes: 4096,
-            record_bytes: MAX_RECORD_BYTES,
+            record_bytes: MOST_ENTRY_BYTES,
             snapshot_after: 50,
             transfer_ticks: 1,
             faulty_ticks: 200,
@@ -95,7 +95,7 @@ impl Settings {
         let election_ticks = 2 * heartbeat_ticks + 1 + draw(6 * heartbeat_ticks);
         let max_batch_entries = [1, 2, 3, 8, 64][index(draw(5))];
         let segment_bytes = 1 + draw(4096);
-        let record_bytes = [200, 500, MAX_RECORD_BYTES][index(draw(3))];
+        let record_bytes = [200, 500, MOST_ENTRY_BYTES][index(draw(3))];
         let snapshot_after = 5 + draw(46);
         let transfer_ticks = 1 + draw(20);
         let faulty_ticks = 200 + draw(401);
@@ -198,7 +198,7 @@ mod tests {
             assert!([1, 2, 3, 8, 64].contains(&s.max_batch_entries), "{s:?}");
             assert!((1..=4096).contains(&s.segment_bytes), "{s:?}");
             assert!(
-                [200, 500, MAX_RECORD_BYTES].contains(&s.record_bytes),
+                [200, 500, MOST_ENTRY_BYTES].contains(&s.record_bytes),
                 "{s:?}"
             );
             assert!((5..=50).contains(&s.snapshot_after), "{s:?}");

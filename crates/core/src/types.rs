@@ -2,6 +2,8 @@
 
 use alloc::vec::Vec;
 
+use serde::{Deserialize, Serialize};
+
 /// The largest encoded command. `propose` refuses more.
 pub const MAX_COMMAND_BYTES: u64 = 1 << 20;
 /// The largest network frame.
@@ -14,15 +16,15 @@ pub const ENVELOPE_OVERHEAD: u64 = 1 << 10;
 pub const MAX_MEMBERS: usize = 9;
 
 /// Fixed when the node is created.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct NodeId(pub u64);
 
 /// 0 before the first election.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Term(pub u64);
 
 /// The first entry is 1. 0 means "before the log".
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct LogIndex(pub u64);
 
 impl Term {
@@ -38,13 +40,13 @@ impl LogIndex {
 }
 
 /// What an entry carries. The core never looks inside a command.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Payload {
     Noop,
     Command(Vec<u8>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub index: LogIndex,
     pub term: Term,

@@ -19,6 +19,7 @@
 
 pub mod disk;
 mod files;
+pub mod format;
 mod mem;
 mod process;
 mod real;
