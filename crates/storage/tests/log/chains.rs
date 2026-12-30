@@ -413,6 +413,7 @@ impl Chain<'_> {
                     return Next::Round;
                 }
                 count(self.counts, REFUSED);
+                count(self.counts, refusal.reason.code());
                 return Next::End;
             }
         }
@@ -477,7 +478,9 @@ fn chains(rules: Rules) {
     let refused = (rules == Rules::Windows).then_some(REFUSED);
     let names: BTreeSet<&str> = PROMISED.into_iter().chain(refused).collect();
     println!("{rules:?} rules, seeds {seeds:?}");
-    for &name in &names {
+    // And the reasons of the refusals.
+    let reasons = counts.keys().filter(|name| !names.contains(*name));
+    for &name in names.iter().chain(reasons) {
         println!("  {name}: {}", counts.get(name).copied().unwrap_or(0));
     }
     let never: Vec<&&str> = names
