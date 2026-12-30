@@ -12,7 +12,9 @@ use crabraft_core::{
 };
 use crabraft_node::{Answer, Ended, Fed, Input, Node, RequestId, Step};
 use crabraft_storage::disk::Disk;
-use crabraft_storage::{Body as Recorded, Cause, Operation, Planned, Record, StorageFailed};
+use crabraft_storage::{
+    Body as Recorded, Cause, Identity, LogSettings, Operation, Planned, Record, StorageFailed,
+};
 
 fn config(id: u64, members: u64) -> Config {
     Config {
@@ -371,4 +373,49 @@ fn a_second_leader_stops_the_node_and_the_queued_reply_stays() {
     ];
     assert_eq!(steps, expected);
     assert_eq!(sink.sent, []);
+}
+
+#[test]
+fn a_large_ready_is_stored_in_several_steps_before_anything_leaves() {
+    let identity = Identity {
+        cluster: 1,
+        node: NodeId(2),
+        members: config(2, 3).members,
+    };
+    // One byte for each record, so each entry gets a record of its own.
+    let settings = LogSettings::new(u64::MAX, 1).unwrap();
+    let start_small = |disk| Node::start(disk, &identity, settings, config(2, 3), 2).unwrap();
+    let mut node = start_small(fresh(&config(2, 3)));
+    let entries: Vec<Entry> = (1..=3)
+        .map(|index| Entry {
+            index: LogIndex(index),
+            term: Term(1),
+            payload: Payload::Noop,
+        })
+        .collect();
+    let mut message = heartbeat_to_2(1, 1);
+    if let Body::AppendEntries { entries: sent, .. } = &mut message.body {
+        sent.clone_from(&entries);
+    }
+    node.enqueue(Input::Message(message));
+    let mut sink = Sink::default();
+    let expected = [
+        Step::Feed(Fed::Done),
+        Step::Store { first: true },
+        Step::Store { first: false },
+        Step::Store { first: false },
+        Step::Send,
+        Step::Answer,
+        Step::Advance,
+        Step::Idle,
+    ];
+    let mut steps = Vec::new();
+    for _ in &expected {
+        steps.push(node.step(&mut sink));
+        assert_eq!(sink.sent.is_empty(), steps.len() < 5, "{steps:?}");
+    }
+    assert_eq!(steps, expected);
+    let mut disk = node.into_files();
+    disk.power_failure(&mut |_| 0);
+    assert_eq!(start_small(disk).log().entries(), entries);
 }
