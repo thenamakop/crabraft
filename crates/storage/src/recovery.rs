@@ -85,7 +85,8 @@ pub(crate) fn snapshot_name(number: u64) -> String {
 }
 
 /// The id in the name of a segment. Other files are no segments.
-fn segment_id(name: &str) -> Option<u64> {
+#[must_use]
+pub fn segment_id(name: &str) -> Option<u64> {
     let digits = name.strip_prefix("segment-")?.strip_suffix(".wal")?;
     let id = u64::from_str_radix(digits, 16).ok()?;
     (id >= 1 && segment_name(id) == name).then_some(id)

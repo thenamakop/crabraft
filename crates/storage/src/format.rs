@@ -141,6 +141,20 @@ pub fn frame(
 ) -> Result<Frame<'_>, Broken> {
     let start = usize::try_from(at).ok();
     let rest = start.and_then(|at| file.get(at..)).unwrap_or_default();
+    frame_of(rest, at, segment, sequence)
+}
+
+/// Like [`frame`], for bytes that stand, or are to stand, at the offset `at`, without the
+/// file in front of them.
+///
+/// # Errors
+/// As [`frame`].
+pub fn frame_of(
+    rest: &[u8],
+    at: u64,
+    segment: u64,
+    sequence: Option<u64>,
+) -> Result<Frame<'_>, Broken> {
     let fixed = rest.first_chunk::<FIXED>().ok_or(Broken::Length)?;
     // All fields are inside the fixed bytes, so none of the reads comes up short.
     let mut fields = Reader(fixed);

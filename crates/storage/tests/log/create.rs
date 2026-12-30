@@ -664,3 +664,27 @@ fn the_advice_leads_to_a_node_that_survives() {
         assert_eq!(already, expected);
     }
 }
+
+/// Raft 15.1: during creation, what is durable gives F1, then F4, then a log. So the simulator,
+/// which starts to look behind creation, needs no exception for any of them.
+#[test]
+fn the_image_during_creation_is_f1_then_f4_then_a_log() {
+    for k in 1..=9 {
+        let mut disk = Disk::new(Rules::Posix);
+        let done = Planned {
+            tag: 0,
+            part: u64::MAX,
+        };
+        disk.process().plan(k, done);
+        let _ = create(&mut disk, &identity());
+        let crashed = disk.process().crashed().map(|crashed| crashed.operation);
+        assert_eq!(crashed, Some(k));
+        disk.power_failure(&mut |_| 0);
+        let expected = match k {
+            1..=6 => "F1",
+            7 | 8 => "F4",
+            _ => "starts",
+        };
+        assert_eq!(next_start(&disk), expected, "after operation {k}");
+    }
+}

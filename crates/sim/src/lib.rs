@@ -14,6 +14,7 @@ pub mod sweep;
 pub mod trace;
 pub mod trace_file;
 pub mod view;
+pub mod watched;
 
 use settings::Settings;
 pub use sim::{Failure, Limit, MAX_EVENTS, MAX_TRACE_EVENTS, Plant, Sent, Sim};

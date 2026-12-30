@@ -36,5 +36,5 @@ pub use mem::{LogOp, MemLog, StorageError};
 pub use process::{After, Crashed, Failed, Operation, Planned, Process, Turn, part_of};
 pub use real::RealFiles;
 pub use record::{Body, Record, Rule, SnapshotKind, replay};
-pub use recovery::{Found, Identity, decide, recover};
+pub use recovery::{Found, Identity, decide, recover, segment_id};
 pub use refusal::{Cause, CreateError, OpenError, Reason, Refusal, StorageFailed};
