@@ -302,7 +302,12 @@ fn f10_an_entry_term_goes_down() {
 
 #[test]
 fn f10_an_entry_term_above_the_record() {
-    after_six("f10_above", (2, Some(3)), &entries(&[(5, 3)]), TERM_ABOVE);
+    after_six(
+        "f10_entry_above",
+        (2, Some(3)),
+        &entries(&[(5, 3)]),
+        TERM_ABOVE,
+    );
 }
 
 #[test]
@@ -619,7 +624,12 @@ fn f10_a_snapshot_term_above_the_record() {
     folder
         .files
         .insert(SNAPSHOT.to_owned(), SNAPSHOT_BYTES.to_vec());
-    refuses("f10_above", &folder, "F10", &contradicts(3, SNAPSHOT_TERM));
+    refuses(
+        "f10_snapshot_above",
+        &folder,
+        "F10",
+        &contradicts(3, SNAPSHOT_TERM),
+    );
 }
 
 #[test]

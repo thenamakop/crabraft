@@ -1,8 +1,9 @@
 //! Folders built byte by byte, on the simulated disk and on real files.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use crabraft_core::{Entry, HardState, LogIndex, NodeId, Payload, Restored, SnapshotMeta, Term};
 use crabraft_storage::disk::{Disk, Rules};
@@ -270,6 +271,10 @@ impl Folder {
 
 /// A path of its own for one test, at which nothing exists yet.
 pub fn empty(test: &str) -> PathBuf {
+    // Two tests with one name would empty and fill the same folder at the same time.
+    static TAKEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let new = TAKEN.lock().unwrap().insert(test.to_owned());
+    assert!(new, "the folder name {test} is taken");
     let parent = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
     if let Err(error) = fs::remove_dir_all(&parent) {
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
