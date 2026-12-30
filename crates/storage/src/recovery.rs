@@ -11,7 +11,9 @@ use crabraft_core::{LogIndex, NodeId, Restored, SnapshotMeta, Term};
 
 use crate::create::why_used;
 use crate::files::{FileError, FileErrorKind, Files, LOCK, Listed};
-use crate::format::{Broken, Content, Frame, Header, SnapshotRef, Undecodable, content, frame};
+use crate::format::{
+    Broken, Content, Frame, Header, SnapshotRef, Undecodable, content, frame, frame_of,
+};
 use crate::record::{Body, Rule, State};
 use crate::refusal::{Reason, Refusal};
 
@@ -37,6 +39,8 @@ pub struct Found {
     pub restored: Restored,
     pub(crate) tip: Tip,
     pub(crate) repair: Repair,
+    /// The index in front of the entries, and its term if it is known.
+    pub(crate) before: (LogIndex, Option<Term>),
 }
 
 /// The end of the log, for the writer.
@@ -545,6 +549,7 @@ impl Reading<'_> {
             restored: self.state.restored,
             tip,
             repair,
+            before: (self.state.before, self.state.before_term),
         })
     }
 
@@ -559,6 +564,54 @@ impl Reading<'_> {
         files
             .read(&name)
             .map_err(|error| self.unreadable(name.clone(), error))
+    }
+}
+
+impl Found {
+    /// Takes into what was found the record in `bytes`, written at `at` of the file `name` and
+    /// durable now, if it is the next one of the log, has entries and follows from the records
+    /// before it. Then this is what [`recover`] finds with it (Sim 7.5). Anything else changes
+    /// nothing, and only a reading of the whole log can say what it is.
+    pub fn follow(&mut self, name: &str, at: u64, bytes: &[u8]) -> bool {
+        let tip = self.tip;
+        // Bytes behind the last record, or a segment behind the last one, could be read with it.
+        if self.repair.tail
+            || self.repair.leftover.is_some()
+            || name != segment_name(tip.segment)
+            || at != tip.end
+        {
+            return false;
+        }
+        let Some(number) = tip.number.checked_add(1) else {
+            return false;
+        };
+        let Ok(found) = frame_of(bytes, at, tip.segment, Some(number)) else {
+            return false;
+        };
+        let Ok((hard_state, Content::Entries(entries))) = content(&found) else {
+            return false;
+        };
+        if found.len != wide(bytes.len()) {
+            return false;
+        }
+        let body = Body::Entries(entries);
+        let mut state = State {
+            restored: std::mem::take(&mut self.restored),
+            before: self.before.0,
+            before_term: self.before.1,
+        };
+        let follows = state.check(hard_state, &body).is_ok();
+        if follows {
+            state.apply(hard_state, &body);
+            let (index, term) = state.last();
+            self.tip.end = at.saturating_add(found.len);
+            self.tip.number = number;
+            self.tip.holds_data = true;
+            self.tip.last = (index, term.unwrap_or_default());
+        }
+        self.before = (state.before, state.before_term);
+        self.restored = state.restored;
+        follows
     }
 }
 

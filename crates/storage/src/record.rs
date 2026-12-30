@@ -69,9 +69,9 @@ pub(crate) struct State {
     pub(crate) restored: Restored,
     /// The index in front of the first entry that is present. It is above the snapshot position
     /// only if segments below the first one that is read were deleted.
-    before: LogIndex,
+    pub(crate) before: LogIndex,
     /// Its term, if it is known.
-    before_term: Option<Term>,
+    pub(crate) before_term: Option<Term>,
 }
 
 impl State {

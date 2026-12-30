@@ -11,7 +11,8 @@ use crabraft_core::{Restored, SnapshotMeta};
 use crabraft_storage::disk::Disk;
 use crabraft_storage::format::{self, Content};
 use crabraft_storage::{
-    Body, FileError, Files, FolderSync, Identity, Listed, Record, Refusal, recover, segment_id,
+    Body, FileError, Files, FolderSync, Found, Identity, Listed, Process, Record, Refusal, recover,
+    segment_id,
 };
 
 /// The data record that was given to `write` last: it may be on the disk after a crash in its
@@ -28,6 +29,20 @@ pub struct Writing {
 /// What recovery would say of the disk if the power failed now.
 pub type Durable = Result<Restored, Refusal>;
 
+/// What has changed since the last look at what is durable.
+#[derive(Debug, Default)]
+enum Since {
+    #[default]
+    Nothing,
+    /// One write, and nothing else.
+    Write {
+        name: String,
+        at: u64,
+        bytes: Vec<u8>,
+    },
+    More,
+}
+
 #[derive(Debug)]
 pub struct WatchedDisk {
     disk: Disk,
@@ -37,6 +52,12 @@ pub struct WatchedDisk {
     writing: Option<Writing>,
     /// A start is running: what it writes is the last record again, never a new one.
     starting: bool,
+    since: Since,
+    /// What the last look found. `None` after anything that the next look can't build on.
+    base: Option<Found>,
+    /// How often only the new record was checked, and how often the whole log was read.
+    #[cfg(test)]
+    ways: (u64, u64),
 }
 
 /// The record that these bytes are, if they are one with entries or a snapshot.
@@ -72,6 +93,10 @@ impl WatchedDisk {
             synced: Vec::new(),
             writing: None,
             starting: false,
+            since: Since::Nothing,
+            base: None,
+            #[cfg(test)]
+            ways: (0, 0),
         }
     }
 
@@ -80,8 +105,14 @@ impl WatchedDisk {
         &self.disk
     }
 
-    /// The disk itself, to plan a crash and to end a process.
+    /// The operations of the current start, to plan a crash and to count what leaves.
+    pub fn process(&mut self) -> &mut Process {
+        self.disk.process()
+    }
+
+    /// The disk itself, to end a process.
     pub fn disk_mut(&mut self) -> &mut Disk {
+        self.base = None;
         &mut self.disk
     }
 
@@ -111,24 +142,77 @@ impl WatchedDisk {
     /// # Errors
     /// The refusal that recovery would give.
     pub fn durable(&self) -> Durable {
-        let mut image = self.disk.clone();
-        image.power_failure(&mut |_| 0);
-        recover(&image, &self.identity).map(|found| found.restored)
+        self.recovered().map(|found| found.restored)
     }
 
-    fn calculate(&mut self) {
-        let durable = self.durable();
+    /// Step one of recovery on the image of what is durable.
+    fn recovered(&self) -> Result<Found, Refusal> {
+        let mut image = self.disk.clone();
+        image.power_failure(&mut |_| 0);
+        recover(&image, &self.identity)
+    }
+
+    /// Takes the record that was written and synced since the last look, without reading the
+    /// log. `None` if something else was done, or if only the log can say what the record is.
+    fn short_way(&mut self, synced: &str) -> Option<Restored> {
+        let Since::Write { name, at, bytes } = &self.since else {
+            return None;
+        };
+        if self.starting || name != synced {
+            return None;
+        }
+        let base = self.base.as_mut()?;
+        base.follow(name, *at, bytes).then(|| base.restored.clone())
+    }
+
+    /// What is durable after the sync of `file`, or of a folder.
+    fn calculate(&mut self, file: Option<&str>) {
+        let durable = if let Some(restored) = file.and_then(|file| self.short_way(file)) {
+            #[cfg(test)]
+            {
+                self.ways.0 += 1;
+            }
+            Ok(restored)
+        } else {
+            #[cfg(test)]
+            {
+                self.ways.1 += 1;
+            }
+            let found = self.recovered();
+            self.base = found.as_ref().ok().cloned();
+            found.map(|found| found.restored)
+        };
+        #[cfg(test)]
+        assert_eq!(durable, self.durable(), "the two ways differ");
+        self.since = Since::Nothing;
         self.synced.push(durable);
+    }
+
+    /// Anything that changes the disk and isn't the one write of a record.
+    fn changed(&mut self) {
+        self.since = Since::More;
+    }
+
+    /// After an error nothing that was known is built on.
+    fn kept<T>(&mut self, result: Result<T, FileError>) -> Result<T, FileError> {
+        if result.is_err() {
+            self.base = None;
+        }
+        result
     }
 }
 
 impl Files for WatchedDisk {
     fn make_folder(&mut self) -> Result<(), FileError> {
-        self.disk.make_folder()
+        self.changed();
+        let done = self.disk.make_folder();
+        self.kept(done)
     }
 
     fn create(&mut self, name: &str) -> Result<(), FileError> {
-        self.disk.create(name)
+        self.changed();
+        let done = self.disk.create(name);
+        self.kept(done)
     }
 
     fn write(&mut self, name: &str, at: u64, bytes: &[u8]) -> Result<(), FileError> {
@@ -138,38 +222,54 @@ impl Files for WatchedDisk {
         {
             self.writing = Some(writing);
         }
-        self.disk.write(name, at, bytes)
+        self.since = match self.since {
+            Since::Nothing => Since::Write {
+                name: name.to_owned(),
+                at,
+                bytes: bytes.to_vec(),
+            },
+            _ => Since::More,
+        };
+        let done = self.disk.write(name, at, bytes);
+        self.kept(done)
     }
 
     fn set_len(&mut self, name: &str, len: u64) -> Result<(), FileError> {
-        self.disk.set_len(name, len)
+        self.changed();
+        let done = self.disk.set_len(name, len);
+        self.kept(done)
     }
 
     fn sync(&mut self, name: &str) -> Result<(), FileError> {
-        self.disk.sync(name)?;
+        let done = self.disk.sync(name);
+        self.kept(done)?;
         if let Some(writing) = &mut self.writing
             && segment_id(name) == Some(writing.segment)
         {
             writing.synced = true;
         }
-        self.calculate();
+        self.calculate(Some(name));
         Ok(())
     }
 
     fn sync_folder(&mut self) -> Result<FolderSync, FileError> {
-        let done = self.disk.sync_folder()?;
-        self.calculate();
+        let done = self.disk.sync_folder();
+        let done = self.kept(done)?;
+        self.calculate(None);
         Ok(done)
     }
 
     fn sync_parent(&mut self) -> Result<FolderSync, FileError> {
-        let done = self.disk.sync_parent()?;
-        self.calculate();
+        let done = self.disk.sync_parent();
+        let done = self.kept(done)?;
+        self.calculate(None);
         Ok(done)
     }
 
     fn delete(&mut self, name: &str) -> Result<(), FileError> {
-        self.disk.delete(name)
+        self.changed();
+        let done = self.disk.delete(name);
+        self.kept(done)
     }
 
     fn list(&self) -> Result<Vec<Listed>, FileError> {
@@ -187,10 +287,13 @@ impl Files for WatchedDisk {
 
 #[cfg(test)]
 mod tests {
-    use crabraft_core::{HardState, NodeId, Term};
+    use crabraft_core::{Entry, HardState, LogIndex, NodeId, Payload, Term};
     use crabraft_storage::disk::holding;
     use crabraft_storage::format::MOST_ENTRY_BYTES;
     use crabraft_storage::{Log, LogSettings, Planned};
+
+    use rand_chacha::ChaCha8Rng;
+    use rand_chacha::rand_core::{Rng, SeedableRng};
 
     use super::*;
 
@@ -285,5 +388,175 @@ mod tests {
         let files = log.files_mut();
         files.end_start();
         assert_eq!(files.writing(), None);
+    }
+
+    /// A record at the end of the first segment, as a test writes it past the log. `next` is
+    /// the number it gets.
+    fn planted(files: &WatchedDisk, next: u64, content: &format::Content) -> (u64, Vec<u8>) {
+        let name = "segment-0000000000000001.wal";
+        let at = u64::try_from(files.disk().read(name).unwrap().len()).unwrap();
+        let place = format::Place {
+            segment: 1,
+            position: at,
+            sequence: next,
+        };
+        (at, format::encode(place, term(1), content).unwrap())
+    }
+
+    /// What only a reading of the whole log can judge is left to it: the comparison after the
+    /// sync fails if the short way takes one of these.
+    #[test]
+    fn what_the_short_way_must_not_take() {
+        let name = "segment-0000000000000001.wal";
+        let entries = format::Content::Entries(Vec::new());
+        let link = format::Content::Link { next: 2 };
+        for (content, damage) in [(&entries, true), (&link, false)] {
+            let mut log = log();
+            log.store(term(1), &[]).unwrap();
+            let files = log.files_mut();
+            files.take_synced();
+            let (at, mut bytes) = planted(files, 4, content);
+            if damage {
+                // A byte of the term, which the checksum covers.
+                bytes[34] ^= 2;
+            }
+            files.write(name, at, &bytes).unwrap();
+            files.sync(name).unwrap();
+            let synced = files.take_synced();
+            match synced.as_slice() {
+                // A broken tail: the record isn't there.
+                [Ok(restored)] if damage => assert_eq!(restored.term, Term(1)),
+                // A link to a segment that doesn't exist.
+                [Err(refusal)] if !damage => assert_eq!(refusal.reason.code(), "F7"),
+                other => panic!("damage {damage}: {other:?}"),
+            }
+        }
+    }
+
+    /// What a run of one seed has done, so that the test can't pass without its inputs.
+    #[derive(Debug, Default)]
+    struct Seen {
+        ways: (u64, u64),
+        rollovers: u64,
+        split: u64,
+        replaced_tails: u64,
+        terms_without_entries: u64,
+        after_crashes: u64,
+        after_errors: u64,
+    }
+
+    /// Stores, crashes, errors and restarts by chance. After every sync the two ways are
+    /// compared, inside the wrapper.
+    fn random_log(seed: u64, total: &mut Seen) {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut below = move |n: u64| rng.next_u64() % n;
+        let settings = LogSettings::new(400, 150).unwrap();
+        let disk = holding(&identity(), &[]).unwrap();
+        let disk = WatchedDisk::new(disk, identity());
+        let (mut log, mut state) = Log::open(disk, &identity(), settings).unwrap();
+        for _ in 0..30 {
+            let fault = below(8);
+            if fault < 2 {
+                let planned = Planned {
+                    tag: 0,
+                    part: [0, 1 << 63, u64::MAX][usize::try_from(below(3)).unwrap()],
+                };
+                let (k, process) = (1 + below(6), log.files_mut().process());
+                if fault == 0 {
+                    process.plan(k, planned);
+                } else {
+                    process.plan_error(k, planned);
+                }
+            }
+            let mut hard_state = HardState {
+                term: state.term,
+                vote: state.vote,
+            };
+            if state.term.0 == 0 || below(3) == 0 {
+                hard_state = term(state.term.0 + 1);
+            }
+            let last = state.entries.len() as u64;
+            // Append behind the last entry, or replace the log from an earlier index on.
+            let replaces = last > 0 && below(3) == 0;
+            let first = if replaces { 1 + below(last) } else { last + 1 };
+            let entries: Vec<Entry> = (0..below(5))
+                .map(|n| Entry {
+                    index: LogIndex(first + n),
+                    term: hard_state.term,
+                    payload: Payload::Command(vec![0; usize::try_from(below(60)).unwrap()]),
+                })
+                .collect();
+            total.replaced_tails += u64::from(replaces && !entries.is_empty());
+            let new_term = hard_state.term != state.term;
+            total.terms_without_entries += u64::from(new_term && entries.is_empty());
+            let mut taken = 0;
+            let failed = loop {
+                match log.store(hard_state, &entries[taken..]) {
+                    Ok(n) => taken += n,
+                    Err(_) => break true,
+                }
+                if taken == entries.len() {
+                    break false;
+                }
+                total.split += 1;
+            };
+            if !failed {
+                state.term = hard_state.term;
+                state.vote = hard_state.vote;
+                if let Some(entry) = entries.first() {
+                    let kept = usize::try_from(entry.index.0 - 1).unwrap();
+                    state.entries.truncate(kept);
+                    state.entries.extend_from_slice(&entries);
+                }
+                continue;
+            }
+            let crashed = log.files_mut().process().crashed().is_some();
+            total.after_crashes += u64::from(crashed);
+            total.after_errors += u64::from(!crashed);
+            let mut files = log.into_files();
+            if below(2) == 0 {
+                files.disk_mut().kill();
+            } else {
+                files.disk_mut().power_failure(&mut below);
+            }
+            files.begin_start();
+            (log, state) = Log::open(files, &identity(), settings).unwrap();
+            log.files_mut().end_start();
+        }
+        let files = log.files_mut();
+        let segments = files.disk().list().unwrap().len() as u64;
+        total.rollovers += segments.saturating_sub(2);
+        total.ways.0 += files.ways.0;
+        total.ways.1 += files.ways.1;
+    }
+
+    #[test]
+    fn both_ways_give_the_same_after_every_sync() {
+        let mut seen = Seen::default();
+        for seed in 0..100 {
+            random_log(seed, &mut seen);
+        }
+        let Seen {
+            ways: (short, full),
+            rollovers,
+            split,
+            replaced_tails,
+            terms_without_entries,
+            after_crashes,
+            after_errors,
+        } = seen;
+        println!("{seen:?}");
+        for count in [
+            short,
+            full,
+            rollovers,
+            split,
+            replaced_tails,
+            terms_without_entries,
+            after_crashes,
+            after_errors,
+        ] {
+            assert!(count > 0, "{seen:?}");
+        }
     }
 }
