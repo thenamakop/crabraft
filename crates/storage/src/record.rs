@@ -1,6 +1,6 @@
-//! A log record, and the one function that turns records into a state.
+//! A log record, and the one place that turns records into a state.
 
-use crabraft_core::{Entry, HardState, Restored, SnapshotMeta};
+use crabraft_core::{Entry, HardState, LogIndex, Restored, SnapshotMeta, Term};
 
 /// Everything between two syncs (Raft design 13.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,16 +27,153 @@ pub enum SnapshotKind {
     Compact,
 }
 
-/// Term, vote, snapshot position and log, as the records leave them.
-pub fn replay<'a>(records: impl IntoIterator<Item = &'a Record>) -> Restored {
-    let mut state = Restored::default();
-    for record in records {
-        state.term = record.hard_state.term;
-        state.vote = record.hard_state.vote;
-        match &record.body {
+/// Why a record doesn't follow from the records before it (F10, Raft design 13.6, point 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Rule {
+    #[error("an entry leaves a gap after the last index")]
+    Gap,
+    #[error("an entry's term is below the term of the entry before it")]
+    EntryTermDown,
+    #[error("an entry's term is above the record's term")]
+    EntryTermAbove,
+    #[error("the term goes down")]
+    TermDown,
+    #[error("the vote changes or disappears within one term")]
+    Vote,
+    #[error("the header disagrees with the records before it")]
+    Header,
+    #[error("a record of this type doesn't belong here")]
+    Place,
+    #[error("the link names another segment than the next one")]
+    Link,
+    #[error("the entries don't have consecutive indexes")]
+    Order,
+    #[error("an entry has index 0, or an index at or below the snapshot position")]
+    BelowSnapshot,
+    #[error("a snapshot is above the last index, or below the snapshot position")]
+    SnapshotPosition,
+}
+
+/// What the records read so far have built, one record at a time.
+#[derive(Debug, Default)]
+pub(crate) struct State {
+    pub(crate) restored: Restored,
+    /// The index in front of the first entry that is present. It is above the snapshot position
+    /// only if segments below the first one that is read were deleted.
+    before: LogIndex,
+    /// Its term, if it is known.
+    before_term: Option<Term>,
+}
+
+impl State {
+    /// The start of a reading above segment 1: the first header gives the last index and its
+    /// term, and the entries up to there are not there.
+    pub(crate) fn from_header(
+        hard_state: HardState,
+        snapshot: SnapshotMeta,
+        last_index: LogIndex,
+        last_term: Term,
+    ) -> Self {
+        let restored = Restored {
+            term: hard_state.term,
+            vote: hard_state.vote,
+            snapshot,
+            entries: Vec::new(),
+        };
+        Self {
+            restored,
+            before: last_index,
+            before_term: Some(last_term),
+        }
+    }
+
+    /// The last index, and its term if it is known.
+    pub(crate) fn last(&self) -> (LogIndex, Option<Term>) {
+        match self.restored.entries.last() {
+            Some(entry) => (entry.index, Some(entry.term)),
+            None => (self.before, self.term_at(self.before)),
+        }
+    }
+
+    fn term_at(&self, index: LogIndex) -> Option<Term> {
+        if index == self.restored.snapshot.index {
+            return Some(self.restored.snapshot.term);
+        }
+        let present = self.restored.entries.iter().find(|e| e.index == index);
+        match present {
+            Some(entry) => Some(entry.term),
+            None if index == self.before => self.before_term,
+            None => None,
+        }
+    }
+
+    /// Whether entries are missing above the snapshot position.
+    pub(crate) fn has_hole(&self) -> bool {
+        self.before > self.restored.snapshot.index
+    }
+
+    /// Whether this record can follow. Nothing changes.
+    pub(crate) fn check(&self, hard_state: HardState, body: &Body) -> Result<(), Rule> {
+        let old = &self.restored;
+        if hard_state.term < old.term {
+            return Err(Rule::TermDown);
+        }
+        if hard_state.term == old.term && old.vote.is_some() && hard_state.vote != old.vote {
+            return Err(Rule::Vote);
+        }
+        match body {
+            Body::Entries(entries) => {
+                let Some(first) = entries.first() else {
+                    return Ok(());
+                };
+                let out_of_order = entries.windows(2).any(
+                    |pair| matches!(pair, [a, b] if a.index.0.checked_add(1) != Some(b.index.0)),
+                );
+                if out_of_order {
+                    return Err(Rule::Order);
+                }
+                // The snapshot position is at least 0, so this also refuses index 0.
+                if first.index <= old.snapshot.index {
+                    return Err(Rule::BelowSnapshot);
+                }
+                let previous = LogIndex(first.index.0.saturating_sub(1));
+                if previous > self.last().0 {
+                    return Err(Rule::Gap);
+                }
+                let mut before = self.term_at(previous);
+                for entry in entries {
+                    if before.is_some_and(|term| entry.term < term) {
+                        return Err(Rule::EntryTermDown);
+                    }
+                    if entry.term > hard_state.term {
+                        return Err(Rule::EntryTermAbove);
+                    }
+                    before = Some(entry.term);
+                }
+            }
+            Body::Snapshot { meta, kind } => {
+                let above = *kind == SnapshotKind::Compact && meta.index > self.last().0;
+                if above || meta.index < old.snapshot.index {
+                    return Err(Rule::SnapshotPosition);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes a record over.
+    pub(crate) fn apply(&mut self, hard_state: HardState, body: &Body) {
+        let state = &mut self.restored;
+        state.term = hard_state.term;
+        state.vote = hard_state.vote;
+        match body {
             Body::Entries(entries) => {
                 // An entry at or below the last index replaces everything from there on.
                 if let Some(first) = entries.first() {
+                    if first.index <= self.before {
+                        self.before = LogIndex(first.index.0.saturating_sub(1));
+                        self.before_term = None;
+                    }
                     state.entries.retain(|entry| entry.index < first.index);
                 }
                 state.entries.extend_from_slice(entries);
@@ -46,16 +183,29 @@ pub fn replay<'a>(records: impl IntoIterator<Item = &'a Record>) -> Restored {
                     SnapshotKind::Install => state.entries.clear(),
                     SnapshotKind::Compact => state.entries.retain(|entry| entry.index > meta.index),
                 }
+                // The snapshot covers the missing entries up to its index, an installed one all.
+                if *kind == SnapshotKind::Install || self.before <= meta.index {
+                    self.before = meta.index;
+                    self.before_term = Some(meta.term);
+                }
                 state.snapshot = *meta;
             }
         }
     }
-    state
+}
+
+/// Term, vote, snapshot position and log, as the records leave them.
+pub fn replay<'a>(records: impl IntoIterator<Item = &'a Record>) -> Restored {
+    let mut state = State::default();
+    for record in records {
+        state.apply(record.hard_state, &record.body);
+    }
+    state.restored
 }
 
 #[cfg(test)]
 mod tests {
-    use crabraft_core::{LogIndex, NodeId, Payload, Term};
+    use crabraft_core::{NodeId, Payload};
 
     use super::*;
 

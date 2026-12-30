@@ -24,9 +24,13 @@ mod mem;
 mod process;
 mod real;
 mod record;
+mod recovery;
+mod refusal;
 
 pub use files::{FileError, FileErrorKind, Files, FolderSync, LOCK, Listed};
 pub use mem::{LogOp, MemLog, StorageError};
 pub use process::{After, Crashed, Failed, Operation, Planned, Process, Turn, part_of};
 pub use real::RealFiles;
-pub use record::{Body, Record, SnapshotKind, replay};
+pub use record::{Body, Record, Rule, SnapshotKind, replay};
+pub use recovery::{Found, Identity, decide, recover};
+pub use refusal::{Cause, Reason, Refusal, StorageFailed};
