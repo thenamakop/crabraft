@@ -14,34 +14,34 @@ use rand_chacha::rand_core::{Rng, SeedableRng};
 
 use crate::folders::{Folder, command, entry, identity, on_disk, reference, segment, state};
 
-const HALF: u64 = 1 << 63;
+pub(crate) const HALF: u64 = 1 << 63;
 /// Nothing of an operation is done, one half of it, all of it.
-const PARTS: [u64; 3] = [0, HALF, u64::MAX];
-const FAILURES: u64 = 100;
+pub(crate) const PARTS: [u64; 3] = [0, HALF, u64::MAX];
+pub(crate) const FAILURES: u64 = 100;
 
-fn settings(segment_bytes: u64, record_bytes: u64) -> LogSettings {
+pub(crate) fn settings(segment_bytes: u64, record_bytes: u64) -> LogSettings {
     LogSettings::new(segment_bytes, record_bytes).unwrap()
 }
 
 /// One segment, and nothing is split.
-fn large() -> LogSettings {
+pub(crate) fn large() -> LogSettings {
     settings(u64::MAX, MOST_ENTRY_BYTES)
 }
 
 /// Every segment with data is full.
-fn small() -> LogSettings {
+pub(crate) fn small() -> LogSettings {
     settings(1, MOST_ENTRY_BYTES)
 }
 
 /// Entries 1:1 and 2:1 in term 1, all durable.
-fn base() -> Folder {
+pub(crate) fn base() -> Folder {
     let mut folder = Folder::new();
     let entries = Content::Entries(vec![entry(1, 1), entry(2, 1)]);
     folder.put(1, state(1, Some(1)), &entries);
     folder
 }
 
-fn open(disk: Disk, settings: LogSettings) -> Log<Disk> {
+pub(crate) fn open(disk: Disk, settings: LogSettings) -> Log<Disk> {
     Log::open(disk, &identity(), settings).unwrap().0
 }
 
@@ -125,11 +125,11 @@ fn fail_at(settings: LogSettings, ready: &Ready, kind: Operation, nth: u32, part
     unreachable!()
 }
 
-fn recovered(disk: &Disk) -> Result<Restored, Refusal> {
+pub(crate) fn recovered(disk: &Disk) -> Result<Restored, Refusal> {
     recover(disk, &identity()).map(|found| found.restored)
 }
 
-fn power_failure(disk: &mut Disk, seed: u64) {
+pub(crate) fn power_failure(disk: &mut Disk, seed: u64) {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     disk.power_failure(&mut |n| rng.next_u64() % n);
 }
@@ -445,9 +445,6 @@ fn not_opened(disk: Disk) -> OpenError {
 
 #[test]
 fn a_log_that_needs_a_repair_is_not_opened() {
-    let mut tail = base();
-    tail.append(1, &[7; 10]);
-    assert_eq!(not_opened(tail.disk()), OpenError::Unrepaired);
     let mut leftover = base();
     leftover.files.insert(segment(2), Vec::new());
     assert_eq!(not_opened(leftover.disk()), OpenError::Unrepaired);
@@ -525,7 +522,7 @@ fn kinds(disk: &Disk, id: u64) -> Vec<&'static str> {
     records(disk, id).iter().map(kind).collect()
 }
 
-fn segments(disk: &Disk) -> Vec<String> {
+pub(crate) fn segments(disk: &Disk) -> Vec<String> {
     let listed = disk.list().unwrap().into_iter().map(|file| file.name);
     listed.filter(|name| name.starts_with("segment-")).collect()
 }

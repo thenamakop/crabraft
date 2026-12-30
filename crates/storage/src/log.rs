@@ -6,7 +6,7 @@ use crabraft_core::{Entry, HardState, Restored};
 use crate::files::{FileError, Files};
 use crate::format::{Content, Header, MOST_ENTRY_BYTES, Place, encode};
 use crate::process::Operation;
-use crate::recovery::{Identity, Tip, decide, segment_name};
+use crate::recovery::{Identity, Repair, Tip, decide, segment_name};
 use crate::refusal::{Cause, OpenError, StorageFailed};
 
 /// The two sizes of the log. Neither is part of the format, and both may change between two
@@ -76,9 +76,32 @@ fn wide(len: usize) -> u64 {
     u64::try_from(len).unwrap_or(u64::MAX)
 }
 
+/// Step two of recovery, in the order of Raft design 13.7.
+fn repair(files: &mut impl Files, tip: &Tip, repair: &Repair) -> Result<(), StorageFailed> {
+    let last = segment_name(tip.segment);
+    if repair.tail {
+        done(files.set_len(&last, tip.end), Operation::SetLen, &last)?;
+    }
+    // The same bytes at the same place make the pages dirty again, so that the sync has
+    // something to do even after a sync that failed (rule K3).
+    let written = &repair.written;
+    let name = segment_name(written.segment);
+    done(
+        files.write(&name, written.at, &written.bytes),
+        Operation::Write,
+        &name,
+    )?;
+    done(files.sync(&name), Operation::Sync, &name)?;
+    // The record written last can stand in the segment in front of the one that was cut.
+    if repair.tail && written.segment != tip.segment {
+        done(files.sync(&last), Operation::Sync, &last)?;
+    }
+    Ok(())
+}
+
 impl<F: Files> Log<F> {
-    /// Takes the lock and reads the log (rules K10 and K11). Gives the log and what the core
-    /// starts with.
+    /// Takes the lock, reads the log and decides (rules K10 and K11), and then repairs its end
+    /// before anything can be promised (rule K3). Gives the log and what the core starts with.
     ///
     /// # Errors
     /// Why the node doesn't start, together with the files.
@@ -91,9 +114,12 @@ impl<F: Files> Log<F> {
             Ok(found) => found,
             Err(refusal) => return Err((OpenError::Refused(Box::new(refusal)), files)),
         };
-        // A node never writes behind a tail or a leftover.
-        if found.tip.needs_repair {
+        // A node never writes behind a leftover.
+        if found.repair.leftover.is_some() {
             return Err((OpenError::Unrepaired, files));
+        }
+        if let Err(failed) = repair(&mut files, &found.tip, &found.repair) {
+            return Err((OpenError::Failed(failed), files));
         }
         let log = Self {
             files,
