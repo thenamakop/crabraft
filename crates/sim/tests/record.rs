@@ -13,7 +13,7 @@ use crabraft_sim::schedule::{self, Fault, Target};
 use crabraft_sim::settings::{Settings, TICK};
 use crabraft_sim::trace::Event;
 use crabraft_sim::view::View;
-use crabraft_storage::replay;
+use crabraft_storage::{Identity, recover};
 
 use Property::{
     ApplyOrder, C1, C2, C4, CommitOrder, ElectedByAMajority, ElectionSafety, LeaderAppendOnly,
@@ -613,9 +613,15 @@ fn durable_is_what_a_power_failure_leaves() {
     for quarter in 1..=160 {
         sim.run_until(quarter * TICK / 4, |_| false).unwrap();
         for node in NODES {
+            let identity = Identity {
+                cluster: 1,
+                node,
+                members: NODES.to_vec(),
+            };
             let mut disk = sim.disk(node).unwrap().clone();
-            disk.power_failure(false);
-            assert_eq!(replay(disk.records()), *sim.view(node).unwrap().durable);
+            disk.power_failure(&mut |_| 0);
+            let found = recover(&disk, &identity).unwrap().restored;
+            assert_eq!(found, *sim.view(node).unwrap().durable);
         }
     }
     let leader = sim.leader().unwrap();

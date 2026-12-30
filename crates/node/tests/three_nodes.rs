@@ -5,13 +5,14 @@
 
 mod common;
 
-use common::Sink;
+use common::{Sink, fresh, start, with};
 use crabraft_core::{
     Body, Config, ENTRY_OVERHEAD, Entry, HardState, LogIndex, MAX_COMMAND_BYTES, Message, NodeId,
     Payload, Reason, Role, StopReason, Term,
 };
-use crabraft_node::{Answer, Ended, Fed, Input, Node, RequestId, Step, create};
-use crabraft_storage::{Body as Recorded, LogOp, MemLog, Record, StorageError};
+use crabraft_node::{Answer, Ended, Fed, Input, Node, RequestId, Step};
+use crabraft_storage::disk::Disk;
+use crabraft_storage::{Body as Recorded, Cause, Operation, Planned, Record, StorageFailed};
 
 fn config(id: u64, members: u64) -> Config {
     Config {
@@ -25,16 +26,21 @@ fn config(id: u64, members: u64) -> Config {
     }
 }
 
-fn node(id: u64, log: MemLog) -> Node {
-    Node::start(log, config(id, 3), id).unwrap()
+/// Node `id` of three, on this disk. Its core has the seed `id`.
+fn node(id: u64, disk: Disk) -> Node<Disk> {
+    start(disk, config(id, 3))
 }
 
-fn cluster() -> Vec<Node> {
-    (1..=3).map(|id| node(id, create())).collect()
+fn new_node(id: u64) -> Node<Disk> {
+    node(id, fresh(&config(id, 3)))
+}
+
+fn cluster() -> Vec<Node<Disk>> {
+    (1..=3).map(new_node).collect()
 }
 
 /// Steps until the node is idle or has ended, that last step included.
-fn drain(node: &mut Node, sink: &mut Sink) -> Vec<Step> {
+fn drain(node: &mut Node<Disk>, sink: &mut Sink) -> Vec<Step> {
     let mut steps = Vec::new();
     loop {
         let step = node.step(sink);
@@ -47,7 +53,7 @@ fn drain(node: &mut Node, sink: &mut Sink) -> Vec<Step> {
 }
 
 /// Lets every node work and carries the messages, until nothing is left to carry.
-fn deliver(nodes: &mut [Node]) {
+fn deliver(nodes: &mut [Node<Disk>]) {
     loop {
         let mut sink = Sink::default();
         for node in nodes.iter_mut() {
@@ -64,20 +70,20 @@ fn deliver(nodes: &mut [Node]) {
 }
 
 /// One tick on every node, and all that follows from it.
-fn pass(nodes: &mut [Node]) {
+fn pass(nodes: &mut [Node<Disk>]) {
     for node in nodes.iter_mut() {
         node.tick();
     }
     deliver(nodes);
 }
 
-fn leaders(nodes: &[Node]) -> Vec<usize> {
+fn leaders(nodes: &[Node<Disk>]) -> Vec<usize> {
     let leads = |i: &usize| nodes[*i].status().role == Role::Leader;
     (0..nodes.len()).filter(leads).collect()
 }
 
 /// A cluster with a leader, and the leader's position.
-fn settled() -> (Vec<Node>, usize) {
+fn settled() -> (Vec<Node<Disk>>, usize) {
     let mut nodes = cluster();
     for _ in 0..40 {
         pass(&mut nodes);
@@ -116,9 +122,8 @@ fn a_heartbeat_and_its_answer_need_no_store() {
     assert_eq!(drain(follower, &mut sink), quiet);
 }
 
-/// A log with one entry of term 1.
-fn log_with_an_entry() -> MemLog {
-    let mut log = create();
+/// The disk of node `id` of three, whose log has one entry of term 1.
+fn disk_with_an_entry(id: u64) -> Disk {
     let hard_state = HardState {
         term: Term(1),
         vote: None,
@@ -129,24 +134,23 @@ fn log_with_an_entry() -> MemLog {
         payload: Payload::Noop,
     };
     let body = Recorded::Entries(vec![entry]);
-    log.write(Record { hard_state, body }).unwrap();
-    log
+    with(&config(id, 3), &[Record { hard_state, body }])
 }
 
 #[test]
 fn a_leader_stays_and_its_noops_reach_every_follower() {
     // With the switch on, so that a leader without answers would step down.
-    let switched = |id, log| {
+    let switched = |id, disk| {
         let config = Config {
             stability_checks: true,
             ..config(id, 3)
         };
-        Node::start(log, config, id).unwrap()
+        start(disk, config)
     };
     let mut nodes = vec![
-        switched(1, log_with_an_entry()),
-        switched(2, create()),
-        switched(3, create()),
+        switched(1, disk_with_an_entry(1)),
+        switched(2, fresh(&config(2, 3))),
+        switched(3, fresh(&config(3, 3))),
     ];
     for _ in 0..20 {
         nodes[0].tick();
@@ -196,7 +200,7 @@ fn heartbeat_to_2(from: u64, term: u64) -> Message {
 
 #[test]
 fn a_waiting_heartbeat_is_fed_before_the_tick_that_would_start_an_election() {
-    let mut node = node(2, create());
+    let mut node = new_node(2);
     let mut sink = Sink::default();
     while node.status().elapsed + 1 < node.status().timeout {
         node.tick();
@@ -223,7 +227,7 @@ fn misaddressed() -> Input {
 #[test]
 fn a_due_tick_is_fed_after_the_inputs_that_waited_and_before_later_ones() {
     let ignored = Step::Feed(Fed::Ignored(Reason::Misaddressed));
-    let mut node = node(2, create());
+    let mut node = new_node(2);
     let mut sink = Sink::default();
     for _ in 0..10 {
         node.enqueue(misaddressed());
@@ -238,7 +242,7 @@ fn a_due_tick_is_fed_after_the_inputs_that_waited_and_before_later_ones() {
 
 #[test]
 fn two_ticks_due_at_once_count_as_one() {
-    let mut node = node(2, create());
+    let mut node = new_node(2);
     node.tick();
     node.tick();
     let steps = drain(&mut node, &mut Sink::default());
@@ -296,7 +300,7 @@ fn a_leader_that_loses_its_role_answers_unknown_once() {
 
 #[test]
 fn an_applied_write_is_answered_in_the_answer_step() {
-    let mut node = Node::start(create(), config(1, 1), 1).unwrap();
+    let mut node = start(fresh(&config(1, 1)), config(1, 1));
     let mut sink = Sink::default();
     for _ in 0..20 {
         node.tick();
@@ -305,7 +309,7 @@ fn an_applied_write_is_answered_in_the_answer_step() {
     node.enqueue(propose(1));
     let before_the_answer = [
         Step::Feed(Fed::Done),
-        Step::Store,
+        Step::Store { first: true },
         Step::Send,
         Step::Advance,
     ];
@@ -324,22 +328,32 @@ fn an_applied_write_is_answered_in_the_answer_step() {
 
 #[test]
 fn a_candidate_whose_sync_fails_sends_nothing() {
-    let mut log = create();
-    log.fail_nth(LogOp::Sync, 2); // The first sync is the one of `start`.
-    let mut node = node(1, log);
+    let mut node = new_node(1);
+    // The write of the vote, then its sync.
+    let process = node.files_mut().process();
+    process.plan_error(2, Planned { tag: 0, part: 0 });
     let mut sink = Sink::default();
     while node.status().role != Role::Candidate {
         node.tick();
         node.step(&mut sink);
     }
-    let failed = Ended::Storage(StorageError::Failed(LogOp::Sync));
-    assert_eq!(drain(&mut node, &mut sink), [Step::Ended(failed)]);
+    let steps = drain(&mut node, &mut sink);
+    assert!(
+        matches!(
+            steps.as_slice(),
+            [Step::Ended(Ended::Storage(StorageFailed {
+                cause: Cause::Operation(Operation::Sync, _),
+                ..
+            }))]
+        ),
+        "{steps:?}"
+    );
     assert_eq!(sink.sent, []);
 }
 
 #[test]
 fn a_second_leader_stops_the_node_and_the_queued_reply_stays() {
-    let mut node = node(2, create());
+    let mut node = new_node(2);
     let mut sink = Sink::default();
     node.enqueue(Input::Message(heartbeat_to_2(1, 1))); // Queues a reply in the core.
     node.enqueue(Input::Message(heartbeat_to_2(3, 1)));

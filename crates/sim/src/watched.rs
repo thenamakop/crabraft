@@ -145,6 +145,14 @@ impl WatchedDisk {
         self.recovered().map(|found| found.restored)
     }
 
+    /// What a start would find on the disk as it is read now, also what isn't synced.
+    ///
+    /// # Errors
+    /// Why recovery refuses.
+    pub fn found(&self) -> Durable {
+        recover(&self.disk, &self.identity).map(|found| found.restored)
+    }
+
     /// Step one of recovery on the image of what is durable.
     fn recovered(&self) -> Result<Found, Refusal> {
         let mut image = self.disk.clone();

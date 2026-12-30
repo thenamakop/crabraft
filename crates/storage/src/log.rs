@@ -187,6 +187,12 @@ impl<F: Files> Log<F> {
         &self.reported
     }
 
+    /// The files, to read.
+    #[must_use]
+    pub fn files(&self) -> &F {
+        &self.files
+    }
+
     /// The files, to plan a crash in a test.
     pub fn files_mut(&mut self) -> &mut F {
         &mut self.files

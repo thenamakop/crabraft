@@ -5,7 +5,8 @@ use std::rc::Rc;
 
 use crabraft_core::{Entry, LogIndex, NodeId, Restored, Role, Round, SnapshotMeta, Status, Term};
 use crabraft_node::Node;
-use crabraft_storage::{MemLog, replay};
+
+use crate::watched::WatchedDisk;
 
 /// A part of a view that most steps leave as it is. Views share it, so keeping one costs no
 /// copy of the log. A change through a view copies it first, so no other view sees it.
@@ -80,7 +81,7 @@ impl View {
     /// The view of a running node, with what is durable of it. It shares the entries with
     /// the view from before if they are the same.
     #[must_use]
-    pub fn of(node: &Node, durable: Shared<Restored>, before: Option<&Self>) -> Self {
+    pub fn of(node: &Node<WatchedDisk>, durable: Shared<Restored>, before: Option<&Self>) -> Self {
         let entries = match before {
             Some(before) if *before.entries == node.log().entries() => before.entries.clone(),
             _ => node.log().entries().to_vec().into(),
@@ -93,34 +94,5 @@ impl View {
             checksum: node.state().checksum(),
             durable,
         }
-    }
-}
-
-/// What recovery would find if the power failed now: only what is synced.
-pub(crate) fn durable_of(disk: &MemLog) -> Shared<Restored> {
-    replay(disk.synced()).into()
-}
-
-#[cfg(test)]
-mod tests {
-    use crabraft_core::HardState;
-    use crabraft_storage::{Body, Record};
-
-    use super::*;
-
-    #[test]
-    fn durable_leaves_out_what_is_only_written() {
-        let record = |term| Record {
-            hard_state: HardState {
-                term: Term(term),
-                vote: None,
-            },
-            body: Body::Entries(Vec::new()),
-        };
-        let mut log = MemLog::default();
-        log.write(record(1)).unwrap();
-        log.sync().unwrap();
-        log.write(record(2)).unwrap();
-        assert_eq!(durable_of(&log).term, Term(1));
     }
 }

@@ -8,8 +8,9 @@ use crabraft_core::{
     Config, ENTRY_OVERHEAD, MAX_COMMAND_BYTES, Message, NodeId, Payload, Reason, Restored, Role,
     Status, Term,
 };
-use crabraft_node::{Answer, Ended, Exit, Fed, Input, Node, RequestId, Step, create};
-use crabraft_storage::{Crashed, MemLog, Operation, Planned, Process, Record as Stored, replay};
+use crabraft_node::{Answer, Ended, Exit, Fed, Input, Node, RequestId, Step};
+use crabraft_storage::disk::{Disk, holding};
+use crabraft_storage::{Crashed, Identity, Operation, Planned, Record as Stored};
 
 use crate::Outcome;
 use crate::checks::{Checked, Checker, Property, Violation};
@@ -21,7 +22,43 @@ use crate::rng::{below, core_seed, entry_stream};
 use crate::schedule::{self, Entry, Fault, Invalid};
 use crate::settings::{Refused, Settings, TICK};
 use crate::trace::{self, Part, StartResult, Summary, Trace, Way};
-use crate::view::{View, durable_of};
+use crate::view::{Shared, View};
+use crate::watched::{Durable, WatchedDisk};
+
+type SimNode = Node<WatchedDisk>;
+
+/// The runs stay as they were on a list of records, so that their hashes show that the real
+/// log does the same. This goes when the runs use segments and storage errors.
+mod as_before {
+    use crabraft_storage::disk::Disk;
+    use crabraft_storage::format::MOST_ENTRY_BYTES;
+    use crabraft_storage::{Crashed, LogSettings, Operation};
+
+    /// Nothing rolls over, and no `Ready` is split.
+    pub(super) fn log_settings() -> LogSettings {
+        LogSettings::new(u64::MAX, MOST_ENTRY_BYTES).expect("both are in range")
+    }
+
+    /// A log begins with its header and the created record.
+    pub(super) fn record_number(number: u64) -> u64 {
+        number.saturating_sub(2)
+    }
+
+    /// A start only synced. Now it writes the last record again and then syncs.
+    pub(super) fn crashed_at(crashed: Crashed) -> (u64, Operation) {
+        (crashed.operation.saturating_sub(1), crashed.kind)
+    }
+
+    /// A crash does its operation in full or not at all.
+    pub(super) fn part(done: bool) -> u64 {
+        if done { u64::MAX } else { 0 }
+    }
+
+    /// Everything that isn't synced is kept, or all of it is lost.
+    pub(super) fn power_failure(disk: &mut Disk, keep_unsynced: bool) {
+        disk.power_failure(&mut |n| if keep_unsynced { n - 1 } else { 0 });
+    }
+}
 
 /// Reaching this number of queue events fails a run. Ten times the most that was seen in one.
 pub const MAX_EVENTS: u64 = 111_050;
@@ -140,9 +177,9 @@ struct Held {
 #[derive(Debug)]
 struct Slot {
     /// `None` while the node is down.
-    node: Option<Box<Node>>,
+    node: Option<Box<SimNode>>,
     /// The disk of a node that is down.
-    log: Option<MemLog>,
+    disk: Option<WatchedDisk>,
     /// A sync is running: messages and a due tick wait.
     busy: bool,
     /// Grows with every start. Events of an earlier start are ignored.
@@ -300,11 +337,15 @@ impl Sim {
         };
         sim.write(begin);
         let ids = (1..=sim.settings.nodes).map(NodeId);
-        let mut logs = records.into_iter().map(log_holding);
+        let mut records = records.into_iter();
         for (id, first_tick) in ids.zip(sim.settings.first_ticks.clone()) {
+            // The create command is a process of its own, and no fault reaches it.
+            let identity = sim.identity(id);
+            let disk = holding(&identity, &records.next().unwrap_or_default())
+                .expect("a new disk takes any node and its records");
             let slot = Slot {
                 node: None,
-                log: Some(logs.next().unwrap_or_else(create)),
+                disk: Some(WatchedDisk::new(disk, identity)),
                 busy: false,
                 start: 0,
                 inbox: VecDeque::new(),
@@ -389,22 +430,34 @@ impl Sim {
     /// What a start of this node would find now, also what is written and not synced.
     #[must_use]
     pub fn found(&self, node: NodeId) -> Option<Restored> {
-        Some(replay(self.disk(node)?.records()))
+        self.watched(node)?.found().ok()
     }
 
     /// What a power failure would certainly leave of this node.
     #[must_use]
     pub fn durable(&self, node: NodeId) -> Option<Restored> {
-        Some(replay(self.disk(node)?.synced()))
+        self.watched(node)?.durable().ok()
     }
 
     /// The disk of a node, also while the node is down.
     #[must_use]
-    pub fn disk(&self, node: NodeId) -> Option<&MemLog> {
+    pub fn disk(&self, node: NodeId) -> Option<&Disk> {
+        Some(self.watched(node)?.disk())
+    }
+
+    fn watched(&self, node: NodeId) -> Option<&WatchedDisk> {
         let slot = self.nodes.get(&node)?;
-        slot.log
+        slot.disk
             .as_ref()
-            .or_else(|| Some(slot.node.as_ref()?.disk()))
+            .or_else(|| Some(slot.node.as_ref()?.files()))
+    }
+
+    fn identity(&self, node: NodeId) -> Identity {
+        Identity {
+            cluster: 1,
+            node,
+            members: (1..=self.settings.nodes).map(NodeId).collect(),
+        }
     }
 
     /// Starts a node that is down. The seed of its core comes from the crash that ended it
@@ -605,7 +658,7 @@ impl Sim {
             .values_mut()
             .filter_map(|slot| slot.node.as_mut())
         {
-            for crash in node.process().drop_plans() {
+            for crash in node.files_mut().process().drop_plans() {
                 let downfall = self.downfalls.remove(&crash);
                 // A crash of a script is no entry of the schedule.
                 if downfall.is_some_and(|downfall| downfall.restart_after.is_some()) {
@@ -770,8 +823,9 @@ impl Sim {
         if k == 0 {
             self.end_process(id, number, None);
         } else {
-            let part = if done { u64::MAX } else { 0 };
-            node.process().plan(k, Planned { tag: number, part });
+            let part = as_before::part(done);
+            let planned = Planned { tag: number, part };
+            node.files_mut().process().plan(k, planned);
         }
     }
 
@@ -785,11 +839,13 @@ impl Sim {
         };
         let start = slot.start;
         if let Some(running) = slot.node.take() {
-            let mut log = running.into_log();
+            let mut disk = running.into_files();
             if downfall.power {
-                log.power_failure(downfall.keep_unsynced);
+                as_before::power_failure(disk.disk_mut(), downfall.keep_unsynced);
+            } else {
+                disk.disk_mut().kill();
             }
-            slot.log = Some(log);
+            slot.disk = Some(disk);
         }
         slot.busy = false;
         slot.inbox.clear();
@@ -831,25 +887,29 @@ impl Sim {
             max_batch_bytes: MAX_COMMAND_BYTES + ENTRY_OVERHEAD,
             max_batch_entries: self.settings.max_batch_entries,
         };
+        let identity = self.identity(id);
         let slot = self
             .nodes
             .get_mut(&id)
             .ok_or_else(|| refused("there is no such node".to_owned()))?;
-        let mut log = slot
-            .log
+        let mut disk = slot
+            .disk
             .take()
             .ok_or_else(|| refused("it is not down".to_owned()))?;
-        *log.process() = Process::default();
-        let node = match Node::start(log, config, core_seed) {
+        disk.begin_start();
+        let settings = as_before::log_settings();
+        let mut node = match Node::start(disk, &identity, settings, config, core_seed) {
             Ok(node) => node,
             Err(failed) => {
-                slot.log = Some(failed.log);
+                slot.disk = Some(failed.files);
                 return Err(refused(failed.error.to_string()));
             }
         };
+        node.files_mut().end_start();
+        node.files_mut().take_synced();
         let result = StartResult::Started(summary(&node));
-        // The start has synced the whole disk.
-        let view = View::of(&node, durable_of(node.disk()), None);
+        let durable = durable_of(node.files().durable());
+        let view = View::of(&node, durable, None);
         slot.start += 1;
         slot.node = Some(Box::new(node));
         let start = slot.start;
@@ -893,8 +953,8 @@ impl Sim {
         // `durable(n)` once more for every node, from the disk as it is now.
         let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
         for id in ids {
-            if let Some(durable) = self.disk(id).map(durable_of) {
-                self.checker.recalculated(id, durable);
+            if let Some(durable) = self.watched(id).map(WatchedDisk::durable) {
+                self.checker.recalculated(id, durable_of(durable));
             }
         }
         let event = self.trace.events().len() as u64;
@@ -950,7 +1010,7 @@ impl Sim {
     }
 
     /// The node and its slot, if it is up in this start.
-    fn up(&mut self, id: NodeId, start: Option<u64>) -> Option<(&mut Node, &mut bool)> {
+    fn up(&mut self, id: NodeId, start: Option<u64>) -> Option<(&mut SimNode, &mut bool)> {
         let slot = self.nodes.get_mut(&id)?;
         if start.is_some_and(|start| start != slot.start) {
             return None;
@@ -1110,7 +1170,7 @@ impl Sim {
             let step = node.step(&mut outbox);
             let fed_input = node.queued() < waiting;
             // What leaves is counted in the order of leaving. After a crash nothing leaves.
-            let process = node.process();
+            let process = node.files_mut().process();
             outbox
                 .messages
                 .retain(|_| process.operate(Operation::Message).done());
@@ -1120,18 +1180,19 @@ impl Sim {
             if let Some(crashed) = process.crashed() {
                 return self.crashed_step(id, outbox, crashed);
             }
-            // One `Store` for each `Ready`, until a `Ready` is split into several records.
-            let stored = step == Step::Store;
-            *busy = stored;
+            // A `Ready` that takes several records waits for one sync.
+            *busy = step == Step::Store { first: true };
+            let last_synced = node.files_mut().take_synced().pop();
             let slot = self.nodes.get_mut(&id).expect("it was just stepped");
             let start = slot.start;
             let input = fed_input.then(|| slot.inbox.pop_front()).flatten();
             let node = slot.node.as_deref().expect("it was just stepped");
             let event = step_event(node, id, start, &step, input);
             // Only a sync changes what is durable.
-            let durable = match (&step, self.checker.view(id)) {
-                (Step::Store, _) | (_, None) => durable_of(node.disk()),
-                (_, Some(before)) => before.durable.clone(),
+            let durable = match (last_synced, self.checker.view(id)) {
+                (Some(synced), _) => durable_of(synced),
+                (None, Some(before)) => before.durable.clone(),
+                (None, None) => durable_of(node.files().durable()),
             };
             let view = View::of(node, durable, self.checker.view(id));
             if let Some(event) = event {
@@ -1143,7 +1204,7 @@ impl Sim {
             let number = (self.trace.events().len() as u64).saturating_sub(1);
             let checked = match step {
                 Step::Feed(_) => self.checker.fed(view, number),
-                Step::Store => self.checker.stored(view, number),
+                Step::Store { .. } => self.checker.stored(view, number),
                 Step::Advance => self.checker.advanced(view, number),
                 Step::Apply => self.checker.apply(view, number),
                 _ => {
@@ -1162,7 +1223,7 @@ impl Sim {
                 self.leave(start, message)?;
             }
             match step {
-                Step::Store => {
+                Step::Store { first: true } => {
                     let normal = self.settings.sync_time;
                     let slow_disk = self.faults.sync_time(id);
                     let time = slow_disk.map_or(normal, |(_, time)| time);
@@ -1211,7 +1272,7 @@ impl Sim {
         for (request, answer) in outbox.answers {
             self.answered(id, request, answer);
         }
-        self.end_process(id, crashed.tag, Some((crashed.operation, crashed.kind)));
+        self.end_process(id, crashed.tag, Some(as_before::crashed_at(crashed)));
         Ok(())
     }
 
@@ -1299,18 +1360,14 @@ impl Sim {
     }
 }
 
-/// A log with these records, all synced.
-fn log_holding(records: Vec<Stored>) -> MemLog {
-    let mut log = create();
-    for record in records {
-        log.write(record)
-            .and_then(|()| log.sync())
-            .expect("a new log takes any record");
-    }
-    log
+/// What recovery finds on a disk whose node ran until now.
+fn durable_of(durable: Durable) -> Shared<Restored> {
+    durable
+        .expect("recovery refuses what the node wrote")
+        .into()
 }
 
-fn summary(node: &Node) -> Summary {
+fn summary(node: &SimNode) -> Summary {
     let status = node.status();
     Summary {
         role: status.role,
@@ -1326,7 +1383,7 @@ fn summary(node: &Node) -> Summary {
 /// What the trace says about one step. `None` for the steps whose messages or answers are
 /// the events.
 fn step_event(
-    node: &Node,
+    node: &SimNode,
     id: NodeId,
     start: u64,
     step: &Step,
@@ -1339,13 +1396,15 @@ fn step_event(
             result: *result,
             summary: summary(node),
         },
-        Step::Store => trace::Event::Store {
-            node: id,
-            // There are no segments yet.
-            segment: 0,
-            sequence: node.disk().records().count() as u64,
-            record: node.disk().records().last()?.clone(),
-        },
+        Step::Store { .. } => {
+            let written = node.files().writing()?;
+            trace::Event::Store {
+                node: id,
+                segment: 0,
+                sequence: as_before::record_number(written.number),
+                record: written.record.clone(),
+            }
+        }
         Step::Apply => {
             let index = node.state().applied();
             trace::Event::Apply {
@@ -1375,7 +1434,7 @@ fn step_event(
 #[cfg(test)]
 mod tests {
     use crabraft_core::{Body, HardState, LogIndex, Round, Term};
-    use crabraft_storage::{Body as Stored, LogOp, Record};
+    use crabraft_storage::{Body as Stored, Planned, Record};
 
     use super::*;
     use crate::record::Origin;
@@ -1613,10 +1672,11 @@ mod tests {
     fn an_error_of_the_disk_that_nobody_injected_fails_the_run() {
         let mut sim = cluster(3);
         sim.crash(NODE, false, 0);
-        let log = sim.nodes.get_mut(&NODE).unwrap().log.as_mut().unwrap();
-        // The first sync is that of the start.
-        log.fail_nth(LogOp::Sync, 2);
         sim.start_again(NODE).unwrap();
+        let (node, _) = sim.up(NODE, None).unwrap();
+        // The next operation on a file fails, and no entry of the schedule asked for it.
+        let planned = Planned { tag: 0, part: 0 };
+        node.files_mut().process().plan_error(1, planned);
         let failure = sim.run_until(40 * TICK, |_| false).unwrap_err();
         assert!(
             matches!(
@@ -1638,14 +1698,18 @@ mod tests {
             .find(|&id| Some(id) != sim.leader() && sim.record().vote(id, term).is_some())
             .unwrap();
         sim.crash(voter, false, 0);
-        let log = sim.nodes.get_mut(&voter).unwrap().log.as_mut().unwrap();
+        // A second vote behind the first is a contradiction, which recovery refuses. So the
+        // node gets another disk: the same entries, and only the run knows the first vote.
+        let entries = sim.found(voter).unwrap().entries;
         let hard_state = HardState {
             term,
             vote: Some(voter),
         };
-        let body = Stored::Entries(Vec::new());
-        log.write(Record { hard_state, body }).unwrap();
-        log.sync().unwrap();
+        let body = Stored::Entries(entries);
+        let identity = sim.identity(voter);
+        let disk = holding(&identity, &[Record { hard_state, body }]).unwrap();
+        let slot = sim.nodes.get_mut(&voter).unwrap();
+        slot.disk = Some(WatchedDisk::new(disk, identity));
         assert_eq!(broken(sim.check_all()), Property::OneVotePerTerm);
     }
 

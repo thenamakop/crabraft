@@ -25,13 +25,8 @@ use crabraft_core::{
     Stepped, StopReason, Term,
 };
 use crabraft_kv::TestMachine;
-use crabraft_storage::{Body, MemLog, Process, Record, StorageError};
-
-/// The log of a node that was never started.
-#[must_use]
-pub fn create() -> MemLog {
-    MemLog::default()
-}
+pub use crabraft_storage::create;
+use crabraft_storage::{Files, Identity, Log, LogSettings, OpenError, StorageFailed};
 
 /// Chosen by the caller and given back with the answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -79,7 +74,7 @@ pub enum Fed {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Ended {
     #[error(transparent)]
-    Storage(#[from] StorageError),
+    Storage(#[from] StorageFailed),
     #[error(transparent)]
     Core(#[from] StopReason),
     /// The core refused a call that the loop makes only when it has to succeed.
@@ -91,7 +86,11 @@ pub enum Ended {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
     Feed(Fed),
-    Store,
+    /// One record was written and synced. A large `Ready` takes several of these, and `first`
+    /// marks the one that begins them.
+    Store {
+        first: bool,
+    },
     Send,
     Apply,
     Answer,
@@ -103,23 +102,24 @@ pub enum Step {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum StartError {
     #[error(transparent)]
-    Storage(#[from] StorageError),
+    Open(#[from] OpenError),
     #[error(transparent)]
     Config(#[from] ConfigError),
 }
 
-/// A node that did not start, and its log.
+/// A node that did not start, and its files.
 #[derive(Debug, thiserror::Error)]
 #[error("the node did not start: {error}")]
-pub struct StartFailed {
+pub struct StartFailed<F: std::fmt::Debug> {
     pub error: StartError,
-    pub log: MemLog,
+    pub files: F,
 }
 
 /// The next part of the `Ready` that is in work.
 #[derive(Clone, Copy, Debug)]
 enum Stage {
-    Store,
+    /// The position in `entries` of the first one that isn't stored yet.
+    Store(usize),
     Send,
     /// The position in `committed` of the entry to apply.
     Apply(usize),
@@ -138,8 +138,8 @@ enum Turn {
 }
 
 #[derive(Debug)]
-pub struct Node {
-    log: MemLog,
+pub struct Node<F> {
+    log: Log<F>,
     core: crabraft_core::Node,
     machine: TestMachine,
     tick_due: bool,
@@ -151,21 +151,25 @@ pub struct Node {
     ended: Option<Ended>,
 }
 
-impl Node {
-    /// Recovers from the log and starts the core.
+impl<F: Files + std::fmt::Debug> Node<F> {
+    /// Recovers from the files and starts the core.
     ///
     /// # Errors
-    /// If the log can't be synced or the configuration is invalid.
-    pub fn start(mut log: MemLog, config: Config, seed: u64) -> Result<Self, StartFailed> {
-        // A killed process can leave a written record that isn't synced. The core must not
-        // rely on it before it is.
-        if let Err(error) = log.sync() {
-            return Err(StartFailed {
-                error: error.into(),
-                log,
-            });
-        }
-        let restored = crabraft_storage::replay(log.records());
+    /// If the node doesn't start: recovery refuses or fails, or the configuration is invalid.
+    pub fn start(
+        files: F,
+        identity: &Identity,
+        settings: LogSettings,
+        config: Config,
+        seed: u64,
+    ) -> Result<Self, StartFailed<F>> {
+        let (log, restored) = match Log::open(files, identity, settings) {
+            Ok(opened) => opened,
+            Err((error, files)) => {
+                let error = error.into();
+                return Err(StartFailed { error, files });
+            }
+        };
         let machine = TestMachine::new(restored.snapshot.index);
         match crabraft_core::Node::new(config, restored, seed) {
             Ok(core) => Ok(Self {
@@ -181,14 +185,14 @@ impl Node {
             }),
             Err(error) => Err(StartFailed {
                 error: error.into(),
-                log,
+                files: log.into_files(),
             }),
         }
     }
 
     #[must_use]
-    pub fn into_log(self) -> MemLog {
-        self.log
+    pub fn into_files(self) -> F {
+        self.log.into_files()
     }
 
     /// Remembers that a tick is due. Two missed ticks count as one.
@@ -230,7 +234,7 @@ impl Node {
                 Turn::Readys => match self.core.ready() {
                     Ok(Some(ready)) => {
                         let writes = ready.hard_state.is_some() || !ready.entries.is_empty();
-                        let first = if writes { Stage::Store } else { Stage::Send };
+                        let first = if writes { Stage::Store(0) } else { Stage::Send };
                         return self.work_on(ready, first, exit);
                     }
                     Ok(None) if self.queue.is_empty() && !self.tick_due => return Step::Idle,
@@ -247,15 +251,21 @@ impl Node {
         self.queue.len()
     }
 
-    /// The log as it is on disk, to read.
+    /// The files of the log, to read.
     #[must_use]
-    pub fn disk(&self) -> &MemLog {
-        &self.log
+    pub fn files(&self) -> &F {
+        self.log.files()
     }
 
-    /// The operations of this start, where a simulator counts the messages and answers.
-    pub fn process(&mut self) -> &mut Process {
-        self.log.process()
+    /// The files of the log, where a simulator counts the messages and answers.
+    pub fn files_mut(&mut self) -> &mut F {
+        self.log.files_mut()
+    }
+
+    /// What the start couldn't delete. None of it stops the node.
+    #[must_use]
+    pub fn reported(&self) -> &[StorageFailed] {
+        self.log.reported()
     }
 
     #[must_use]
@@ -333,8 +343,16 @@ impl Node {
 
     fn work_on(&mut self, mut ready: Ready, stage: Stage, exit: &mut impl Exit) -> Step {
         let (step, next) = match stage {
-            Stage::Store => match self.store(&ready) {
-                Ok(()) => (Step::Store, Stage::Send),
+            Stage::Store(position) => match self.store(&ready, position) {
+                Ok(stored) => {
+                    let first = position == 0;
+                    let next = if stored < ready.entries.len() {
+                        Stage::Store(stored)
+                    } else {
+                        Stage::Send
+                    };
+                    (Step::Store { first }, next)
+                }
                 // No retry: after a failed write or sync nothing is sent or applied.
                 Err(error) => return self.end(error.into()),
             },
@@ -386,17 +404,18 @@ impl Node {
         step
     }
 
-    /// Writes one record and syncs it.
-    fn store(&mut self, ready: &Ready) -> Result<(), StorageError> {
+    /// Writes one record and syncs it, from the entry at `position` on. Gives the position of
+    /// the first entry that is still to be stored.
+    fn store(&mut self, ready: &Ready, position: usize) -> Result<usize, StorageFailed> {
         let status = self.core.status();
         let unchanged = HardState {
             term: status.term,
             vote: status.vote,
         };
         let hard_state = ready.hard_state.unwrap_or(unchanged);
-        let body = Body::Entries(ready.entries.clone());
-        self.log.write(Record { hard_state, body })?;
-        self.log.sync()
+        let rest = ready.entries.get(position..).unwrap_or_default();
+        let taken = self.log.store(hard_state, rest)?;
+        Ok(position.saturating_add(taken))
     }
 
     fn end(&mut self, reason: Ended) -> Step {
@@ -419,6 +438,7 @@ fn ended(error: Error) -> Ended {
 mod tests {
     use super::*;
     use crabraft_core::{ENTRY_OVERHEAD, MAX_COMMAND_BYTES};
+    use crabraft_storage::disk::{Disk, holding};
 
     /// Counts what leaves the node.
     #[derive(Default)]
@@ -448,7 +468,19 @@ mod tests {
         }
     }
 
-    fn started() -> Node {
+    /// A node with a new log on a disk of its own.
+    fn start_new(config: Config) -> Node<Disk> {
+        let identity = Identity {
+            cluster: 1,
+            node: config.id,
+            members: config.members.clone(),
+        };
+        let disk = holding(&identity, &[]).unwrap();
+        let settings = LogSettings::new(u64::MAX, 1 << 20).unwrap();
+        Node::start(disk, &identity, settings, config, 7).unwrap()
+    }
+
+    fn started() -> Node<Disk> {
         let config = Config {
             id: NodeId(1),
             members: vec![NodeId(1), NodeId(2), NodeId(3)],
@@ -458,11 +490,11 @@ mod tests {
             max_batch_bytes: MAX_COMMAND_BYTES + ENTRY_OVERHEAD,
             max_batch_entries: 1024,
         };
-        Node::start(create(), config, 7).unwrap()
+        start_new(config)
     }
 
     /// A node whose core has a `Ready` that the loop does not know about.
-    fn broken() -> Node {
+    fn broken() -> Node<Disk> {
         let mut node = started();
         for _ in 0..20 {
             node.core.tick().unwrap();
@@ -471,7 +503,7 @@ mod tests {
         node
     }
 
-    fn expect_broken(mut node: Node) {
+    fn expect_broken(mut node: Node<Disk>) {
         let end = Step::Ended(Ended::Broken(Error::ReadyOutstanding));
         let mut sink = Sink::default();
         assert_eq!(node.step(&mut sink), end);
@@ -480,7 +512,7 @@ mod tests {
     }
 
     /// A node of a one-node cluster.
-    fn lone() -> Node {
+    fn lone() -> Node<Disk> {
         let config = Config {
             id: NodeId(1),
             members: vec![NodeId(1)],
@@ -490,7 +522,7 @@ mod tests {
             max_batch_bytes: MAX_COMMAND_BYTES + ENTRY_OVERHEAD,
             max_batch_entries: 1024,
         };
-        Node::start(create(), config, 7).unwrap()
+        start_new(config)
     }
 
     #[test]
@@ -524,8 +556,13 @@ mod tests {
 
     #[test]
     fn the_waiting_inputs_and_the_records_can_be_read() {
+        let log_bytes = |node: &Node<Disk>| {
+            let segment = node.files().read("segment-0000000000000001.wal");
+            segment.unwrap().len()
+        };
         let mut node = started();
-        assert_eq!((node.queued(), node.disk().records().count()), (0, 0));
+        // A new log: the header and the created record.
+        assert_eq!((node.queued(), log_bytes(&node)), (0, 252));
         node.enqueue(Input::Propose {
             request: RequestId(1),
             command: vec![1],
@@ -540,7 +577,7 @@ mod tests {
             node.tick();
             while node.step(&mut Sink::default()) != Step::Idle {}
         }
-        assert!(node.disk().records().count() > 0);
+        assert!(log_bytes(&node) > 252);
     }
 
     #[test]

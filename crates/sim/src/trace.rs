@@ -542,7 +542,7 @@ fn put_arrival(out: &mut Vec<u8>, number: u64, copy: bool, queued: bool) {
 }
 
 /// What follows the node of a crash. It is always the first end until a recovery can fail
-/// too, and there are no files before the log is on them.
+/// too. The files that are left are not written yet.
 fn put_crash(
     out: &mut Vec<u8>,
     start: u64,
