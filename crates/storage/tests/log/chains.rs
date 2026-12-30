@@ -64,6 +64,8 @@ enum Steer {
     Tear,
     FailTheCut,
     RollOver,
+    /// The last start of a chain, without a fault: it checks what the last round left.
+    Check,
 }
 
 /// How a round goes on: the chain ends only with a refusal.
@@ -361,7 +363,7 @@ impl Chain<'_> {
                 let planned = Planned { tag: 0, part: 0 };
                 self.disk.process().plan_error(3, planned);
             }
-            Steer::Tear | Steer::RollOver => {}
+            Steer::Tear | Steer::RollOver | Steer::Check => {}
         }
 
         let before = lengths(&self.disk);
@@ -378,7 +380,7 @@ impl Chain<'_> {
                 let readys = match steer {
                     Steer::No => self.below(5),
                     Steer::Tear | Steer::RollOver => 1,
-                    Steer::FailTheCut => 0,
+                    Steer::FailTheCut | Steer::Check => 0,
                 };
                 for _ in 0..readys {
                     let mut ready = self.ready();
@@ -421,6 +423,7 @@ impl Chain<'_> {
             Steer::No => self.end_the_process(),
             Steer::RollOver => self.power_failure(),
             Steer::Tear | Steer::FailTheCut => self.kill(),
+            Steer::Check => {}
         }
         Next::Round
     }
@@ -444,6 +447,7 @@ impl Chain<'_> {
                 return;
             }
         }
+        self.round(Steer::Check);
     }
 }
 
