@@ -13,7 +13,7 @@ use crabraft_storage::disk::{Disk, holding};
 use crabraft_storage::{Crashed, Identity, Operation, Planned, Record as Stored};
 
 use crate::Outcome;
-use crate::checks::{Checked, Checker, Property, Violation};
+use crate::checks::{Checked, Checker, Property, Row, Violation};
 use crate::counts::{self, Counts};
 use crate::faults::{self, Faults, Link};
 use crate::network::{Fate, Internal, Network};
@@ -839,6 +839,10 @@ impl Sim {
         };
         let start = slot.start;
         if let Some(running) = slot.node.take() {
+            let writing = running.files().writing();
+            let writing = writing.filter(|writing| !writing.synced);
+            self.checker
+                .ended(id, writing.map(|writing| &writing.record));
             let mut disk = running.into_files();
             if downfall.power {
                 as_before::power_failure(disk.disk_mut(), downfall.keep_unsynced);
@@ -897,6 +901,9 @@ impl Sim {
             .take()
             .ok_or_else(|| refused("it is not down".to_owned()))?;
         disk.begin_start();
+        // Before the attempt: a start that fails has a number too.
+        slot.start += 1;
+        let start = slot.start;
         let settings = as_before::log_settings();
         let mut node = match Node::start(disk, &identity, settings, config, core_seed) {
             Ok(node) => node,
@@ -906,19 +913,22 @@ impl Sim {
             }
         };
         node.files_mut().end_start();
-        node.files_mut().take_synced();
+        let mut synced = node.files_mut().take_synced();
+        synced.push(node.files().durable());
         let result = StartResult::Started(summary(&node));
-        let durable = durable_of(node.files().durable());
-        let view = View::of(&node, durable, None);
-        slot.start += 1;
-        slot.node = Some(Box::new(node));
-        let start = slot.start;
         let event = self.trace.events().len() as u64;
         self.write(trace::Event::Start {
             node: id,
             start,
             result,
         });
+        let checked = self.checker.synced(id, &synced, Row::Start, event);
+        self.judged(checked, start)?;
+        let durable = durable_of(node.files().durable());
+        let view = View::of(&node, durable, None);
+        if let Some(slot) = self.nodes.get_mut(&id) {
+            slot.node = Some(Box::new(node));
+        }
         let checked = self.checker.started(view, event);
         let ran = self.judged(checked, start)?;
         let tick = Event::Tick {
@@ -954,7 +964,14 @@ impl Sim {
         let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
         for id in ids {
             if let Some(durable) = self.watched(id).map(WatchedDisk::durable) {
-                self.checker.recalculated(id, durable_of(durable));
+                let synced = [durable];
+                let event = self.trace.events().len() as u64;
+                // The row of the end has no start of a node.
+                let checked = self.checker.synced(id, &synced, Row::End, event);
+                self.judged(checked, 0)?;
+                if let [Ok(durable)] = synced {
+                    self.checker.recalculated(id, durable.into());
+                }
             }
         }
         let event = self.trace.events().len() as u64;
@@ -1169,6 +1186,7 @@ impl Sim {
             let waiting = node.queued();
             let step = node.step(&mut outbox);
             let fed_input = node.queued() < waiting;
+            let synced = node.files_mut().take_synced();
             // What leaves is counted in the order of leaving. After a crash nothing leaves.
             let process = node.files_mut().process();
             outbox
@@ -1178,21 +1196,26 @@ impl Sim {
                 .answers
                 .retain(|_| process.operate(Operation::Answer).done());
             if let Some(crashed) = process.crashed() {
+                // What was synced before the crash in this step.
+                let event = self.trace.events().len() as u64;
+                let checked = self.checker.synced(id, &synced, Row::Store, event);
+                let start = self.nodes.get(&id).map_or(0, |slot| slot.start);
+                self.judged(checked, start)?;
                 return self.crashed_step(id, outbox, crashed);
             }
             // A `Ready` that takes several records waits for one sync.
             *busy = step == Step::Store { first: true };
-            let last_synced = node.files_mut().take_synced().pop();
             let slot = self.nodes.get_mut(&id).expect("it was just stepped");
             let start = slot.start;
             let input = fed_input.then(|| slot.inbox.pop_front()).flatten();
             let node = slot.node.as_deref().expect("it was just stepped");
             let event = step_event(node, id, start, &step, input);
             // Only a sync changes what is durable.
-            let durable = match (last_synced, self.checker.view(id)) {
-                (Some(synced), _) => durable_of(synced),
-                (None, Some(before)) => before.durable.clone(),
-                (None, None) => durable_of(node.files().durable()),
+            let durable = match (synced.last(), self.checker.view(id)) {
+                (Some(Ok(synced)), _) => synced.clone().into(),
+                // A refusal is a violation, below. The view keeps what was durable before.
+                (_, Some(before)) => before.durable.clone(),
+                (_, None) => durable_of(node.files().durable()),
             };
             let view = View::of(node, durable, self.checker.view(id));
             if let Some(event) = event {
@@ -1202,6 +1225,8 @@ impl Sim {
                 self.answered(id, request, answer);
             }
             let number = (self.trace.events().len() as u64).saturating_sub(1);
+            let checked = self.checker.synced(id, &synced, Row::Store, number);
+            self.judged(checked, start)?;
             let checked = match step {
                 Step::Feed(_) => self.checker.fed(view, number),
                 Step::Store { .. } => self.checker.stored(view, number),
@@ -1434,7 +1459,7 @@ fn step_event(
 #[cfg(test)]
 mod tests {
     use crabraft_core::{Body, HardState, LogIndex, Round, Term};
-    use crabraft_storage::{Body as Stored, Planned, Record};
+    use crabraft_storage::{Body as Stored, Files, Planned, Record, format};
 
     use super::*;
     use crate::record::Origin;
@@ -1711,6 +1736,46 @@ mod tests {
         let slot = sim.nodes.get_mut(&voter).unwrap();
         slot.disk = Some(WatchedDisk::new(disk, identity));
         assert_eq!(broken(sim.check_all()), Property::OneVotePerTerm);
+    }
+
+    /// Changes a byte of the first record behind the new log, which later records follow. In
+    /// the last record it would be a torn tail, which a start cuts off.
+    fn change_a_byte(disk: &mut Disk) {
+        let name = "segment-0000000000000001.wal";
+        let bytes = disk.read(name).unwrap();
+        // A byte of the term of the record.
+        let at = 252 + 34;
+        let first = format::frame_of(&bytes[252..], 252, 1, None).unwrap();
+        assert!(
+            252 + first.len < bytes.len() as u64,
+            "it is the last record"
+        );
+        disk.write(name, at as u64, &[bytes[at] ^ 2]).unwrap();
+        disk.sync(name).unwrap();
+    }
+
+    #[test]
+    fn a_refusal_while_the_node_runs_is_a_violation() {
+        let (mut sim, leader, _, _) = led();
+        let (node, _) = sim.up(leader, None).unwrap();
+        change_a_byte(node.files_mut().disk_mut());
+        let proposed = sim.propose(leader, vec![1]).map(drop);
+        let ran = proposed.and_then(|()| sim.run_until(sim.now + 10 * TICK, |_| false).map(drop));
+        assert_eq!(broken(ran), Property::Recoverable);
+    }
+
+    /// Self-test 3.
+    #[test]
+    fn a_changed_byte_in_a_synced_segment_fails_the_run() {
+        let (mut sim, leader, _, _) = led();
+        sim.crash(leader, false, 0);
+        let slot = sim.nodes.get_mut(&leader).unwrap();
+        change_a_byte(slot.disk.as_mut().unwrap().disk_mut());
+        let failure = sim.start_again(leader).unwrap_err();
+        assert!(
+            matches!(&failure, Failure::Start { error, .. } if error.contains("can't start")),
+            "{failure}"
+        );
     }
 
     #[test]

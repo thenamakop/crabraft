@@ -2,8 +2,8 @@
 //! never reaches.
 
 use crabraft_core::{
-    AppendOutcome, Body, Entry, LogIndex, Message, NodeId, Payload, Progress, Role, Round,
-    SnapshotMeta, Term,
+    AppendOutcome, Body, Entry, HardState, LogIndex, Message, NodeId, Payload, Progress, Restored,
+    Role, Round, SnapshotMeta, Term,
 };
 use crabraft_sim::Sim;
 use crabraft_sim::checks::{Checked, Checker, Property, Row, Violation};
@@ -13,12 +13,13 @@ use crabraft_sim::schedule::{self, Fault, Target};
 use crabraft_sim::settings::{Settings, TICK};
 use crabraft_sim::trace::Event;
 use crabraft_sim::view::View;
-use crabraft_storage::{Identity, recover};
+use crabraft_storage::disk::{Disk, Rules};
+use crabraft_storage::{Body as Written, Identity, Record, recover};
 
 use Property::{
     ApplyOrder, C1, C2, C4, CommitOrder, ElectedByAMajority, ElectionSafety, LeaderAppendOnly,
-    LeaderCompleteness, LogMatching, OneVotePerTerm, OrderOfIndexes, StateMachineSafety,
-    StoredState,
+    LeaderCompleteness, LogMatching, OneVotePerTerm, OrderOfIndexes, Recoverable, Restart,
+    StateMachineSafety, StoredState,
 };
 
 /// A follower whose term and vote are synced.
@@ -287,11 +288,15 @@ fn the_row_advance_runs_its_checks_in_order() {
 
 #[test]
 fn the_row_start_runs_its_checks_in_order() {
-    let ran = three().started(follower(1, 3, None), 1);
+    let mut checker = three();
+    checker.stored(follower(1, 3, None), 1).unwrap();
+    checker.ended(NodeId(1), None);
+    let ran = checker.started(follower(1, 3, None), 2);
     assert_eq!(
         ran,
         Ok(vec![
             OneVotePerTerm,
+            Restart,
             ElectionSafety,
             LeaderAppendOnly,
             LogMatching,
@@ -640,6 +645,7 @@ fn a_restarted_voter_is_checked_and_passes() {
     let ran = sim.start_again(voter);
     let start_row = [
         Property::OneVotePerTerm,
+        Property::Restart,
         Property::ElectionSafety,
         Property::LeaderAppendOnly,
         Property::LogMatching,
@@ -762,6 +768,81 @@ fn the_row_send_checks_one_vote_per_term() {
     checker.fed(follower(1, 3, Some(3)), 3).unwrap();
     let second = checker.before_send(&granted(1, 3, 3), 4);
     assert_eq!(broken(second), OneVotePerTerm);
+}
+
+/// A node that voted in term 3, has ended, and may come up with that or with the record
+/// that was being written: term 4 and one entry.
+fn ended_while_writing() -> Checker {
+    let mut checker = three();
+    let before = with_log(follower(1, 3, Some(2)), &[(1, 1), (2, 3)]);
+    checker.stored(before, 1).unwrap();
+    let hard_state = HardState {
+        term: Term(4),
+        vote: None,
+    };
+    let body = Written::Entries(vec![entry(2, 4)]);
+    checker.ended(NodeId(1), Some(&Record { hard_state, body }));
+    checker
+}
+
+#[test]
+fn an_older_state_after_a_restart_is_reported() {
+    // The vote is lost, and then one entry.
+    for after in [
+        with_log(follower(1, 3, None), &[(1, 1), (2, 3)]),
+        with_log(follower(1, 3, Some(2)), &[(1, 1)]),
+    ] {
+        assert_eq!(broken(ended_while_writing().started(after, 2)), Restart);
+    }
+}
+
+#[test]
+fn a_state_that_never_existed_is_reported() {
+    let before = with_log(follower(1, 3, Some(2)), &[(1, 1), (2, 3)]);
+    let written = with_log(follower(1, 4, None), &[(1, 1), (2, 4)]);
+    for allowed in [before, written] {
+        assert!(ended_while_writing().started(allowed, 2).is_ok());
+    }
+    // A part of the record, and a part of what was there.
+    for mixed in [
+        with_log(follower(1, 4, None), &[(1, 1), (2, 3)]),
+        with_log(follower(1, 4, None), &[(1, 1), (2, 4), (3, 4)]),
+        with_log(follower(1, 3, Some(2)), &[(1, 1), (2, 4)]),
+    ] {
+        assert_eq!(broken(ended_while_writing().started(mixed, 2)), Restart);
+    }
+}
+
+#[test]
+fn the_two_states_stay_while_the_node_stays_down() {
+    let mut checker = ended_while_writing();
+    checker.ended(NodeId(1), None);
+    let written = with_log(follower(1, 4, None), &[(1, 1), (2, 4)]);
+    assert!(checker.started(written, 2).is_ok());
+}
+
+#[test]
+fn a_vote_of_an_earlier_sync_of_a_step_is_checked() {
+    let mut checker = three();
+    checker.stored(follower(1, 3, Some(2)), 1).unwrap();
+    checker.before_send(&granted(1, 2, 3), 1).unwrap();
+    let durable = |vote: u64| Restored {
+        term: Term(3),
+        vote: Some(NodeId(vote)),
+        ..Restored::default()
+    };
+    let synced = [Ok(durable(3)), Ok(durable(2))];
+    let found = checker.synced(NodeId(1), &synced, Row::Store, 2);
+    assert_eq!(broken(found), OneVotePerTerm);
+    let identity = Identity {
+        cluster: 1,
+        node: NodeId(1),
+        members: NODES.to_vec(),
+    };
+    // A folder with nothing in it.
+    let refused = recover(&Disk::new(Rules::Posix), &identity).map(|found| found.restored);
+    let found = checker.synced(NodeId(1), &[refused], Row::Store, 3);
+    assert_eq!(broken(found), Recoverable);
 }
 
 #[test]

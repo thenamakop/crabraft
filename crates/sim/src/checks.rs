@@ -5,10 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use crabraft_core::{
     AppendOutcome, Body, Entry, LogIndex, Message, NodeId, Restored, Role, SnapshotMeta, Term,
 };
+use crabraft_storage::{Body as RecordBody, Record as Written};
 
 use crate::counts::Counts;
 use crate::record::{Committed, Origin, Record, Stored};
 use crate::view::{Shared, View};
+use crate::watched::Durable;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Property {
@@ -40,6 +42,10 @@ pub enum Property {
     ApplyOrder,
     #[error("State Machine Safety")]
     StateMachineSafety,
+    #[error("Restart")]
+    Restart,
+    #[error("Recoverable")]
+    Recoverable,
 }
 
 /// The row of the table of Sim 9.2, or the end of the run.
@@ -79,6 +85,9 @@ pub struct Checker {
     members: Vec<NodeId>,
     record: Record,
     views: BTreeMap<NodeId, View>,
+    /// For each node that has ended and not started since: what was durable, and that with
+    /// the record that was being written. It may come up with either of the two.
+    ended: BTreeMap<NodeId, (Shared<Restored>, Option<Restored>)>,
     /// Entries that a log has lost to other content, and how many of them were synced.
     replaced: u64,
     replaced_synced: u64,
@@ -94,6 +103,7 @@ impl Checker {
             members,
             record: Record::default(),
             views: BTreeMap::new(),
+            ended: BTreeMap::new(),
             replaced: 0,
             replaced_synced: 0,
             waiting: BTreeSet::new(),
@@ -302,6 +312,41 @@ impl Checker {
         ])
     }
 
+    /// A node has ended. `writing` is the record it gave to the disk and didn't see synced.
+    /// A node that ends again before a start has succeeded keeps the two states it had.
+    pub fn ended(&mut self, node: NodeId, writing: Option<&Written>) {
+        if let Some(view) = self.views.get(&node) {
+            self.ended.entry(node).or_insert_with(|| {
+                let with = writing.map(|record| with_record(&view.durable, record));
+                (view.durable.clone(), with)
+            });
+        }
+    }
+
+    /// What was durable after each sync of one step, in order: *Recoverable*, and *One vote
+    /// per term* for each vote on disk.
+    ///
+    /// # Errors
+    /// The first broken property.
+    pub fn synced(&mut self, node: NodeId, synced: &[Durable], row: Row, event: u64) -> Checked {
+        let at = At::new(row, node, event);
+        for durable in synced {
+            match durable {
+                Err(refusal) => {
+                    let expected = "a disk that recovery can read".to_owned();
+                    let found = format!("{refusal:?}");
+                    return Err(at.broken(Property::Recoverable, expected, found).into());
+                }
+                Ok(durable) => {
+                    if let Some(candidate) = durable.vote {
+                        self.one_vote(&at, durable.term, candidate)?;
+                    }
+                }
+            }
+        }
+        Ok(vec![Property::Recoverable, Property::OneVotePerTerm])
+    }
+
     /// The row *Start*.
     ///
     /// # Errors
@@ -316,7 +361,12 @@ impl Checker {
             self.one_vote(&at, view.durable.term, candidate)?;
         }
         self.record_own_vote(&view, event);
-        let ran = vec![Property::OneVotePerTerm];
+        let mut ran = vec![Property::OneVotePerTerm];
+        if let Some((durable, with)) = self.ended.remove(&id) {
+            ran.push(Property::Restart);
+            let at = At::new(Row::Start, id, event);
+            restarted(&at, &view, &durable, with.as_ref())?;
+        }
         let mut ran = self.after_input(view, Row::Start, event, ran)?;
         if let Some(view) = self.views.get(&id) {
             let at = At::new(Row::Start, id, event);
@@ -816,6 +866,63 @@ fn end_of(view: &View) -> String {
             (entry.index, entry.term)
         });
     format!("index {} term {}", index.0, term.0)
+}
+
+/// *Restart*: the state of the new core is one of the two of the node that ended.
+fn restarted(
+    at: &At,
+    view: &View,
+    durable: &Restored,
+    with: Option<&Restored>,
+) -> Result<(), Box<Violation>> {
+    let core = Restored {
+        term: view.status.term,
+        vote: view.status.vote,
+        snapshot: view.snapshot,
+        entries: view.entries.to_vec(),
+    };
+    if core == *durable || Some(&core) == with {
+        return Ok(());
+    }
+    let mut expected = format!("what was durable, {}", told(durable));
+    if let Some(with) = with {
+        expected = format!(
+            "{expected}, or with the record being written, {}",
+            told(with)
+        );
+    }
+    Err(at.broken(Property::Restart, expected, told(&core)).into())
+}
+
+/// `durable` with `record` behind it (Raft 13.4). Written here a second time, so that
+/// *Restart* doesn't compare a recovery with itself.
+fn with_record(durable: &Restored, record: &Written) -> Restored {
+    let mut state = durable.clone();
+    state.term = record.hard_state.term;
+    state.vote = record.hard_state.vote;
+    // shortcut: a running node writes no snapshot record before Phase 8, which adds it here.
+    if let RecordBody::Entries(entries) = &record.body
+        && let Some(first) = entries.first()
+    {
+        state.entries.retain(|entry| entry.index < first.index);
+        state.entries.extend_from_slice(entries);
+    }
+    state
+}
+
+/// A state in a report: the entries by index and term.
+fn told(state: &Restored) -> String {
+    let entries: Vec<(u64, u64)> = state
+        .entries
+        .iter()
+        .map(|entry| (entry.index.0, entry.term.0))
+        .collect();
+    format!(
+        "term {}, vote {:?}, snapshot {}, entries {entries:?}",
+        state.term.0,
+        state.vote.map(|node| node.0),
+        state.snapshot.index.0
+    )
 }
 
 /// The entry at `index`, if it is above the snapshot position and in the log.
