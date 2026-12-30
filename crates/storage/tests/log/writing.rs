@@ -1,8 +1,10 @@
-//! Writing one record for each sync, and its crash points (Raft design 13.4 and 14).
+//! Writing one record for each sync, rollover, and their crash points (Raft design 13.4 and 14).
 
-use crabraft_core::{Entry, HardState, Restored};
+use std::slice;
+
+use crabraft_core::{Entry, HardState, LogIndex, Restored, Term};
 use crabraft_storage::disk::Disk;
-use crabraft_storage::format::{Content, MOST_ENTRY_BYTES};
+use crabraft_storage::format::{Content, MOST_ENTRY_BYTES, content, frame};
 use crabraft_storage::{
     Cause, Files, Log, LogSettings, OpenError, Operation, Planned, Refusal, StorageFailed, recover,
 };
@@ -23,6 +25,11 @@ fn settings(segment_bytes: u64, record_bytes: u64) -> LogSettings {
 /// One segment, and nothing is split.
 fn large() -> LogSettings {
     settings(u64::MAX, MOST_ENTRY_BYTES)
+}
+
+/// Every segment with data is full.
+fn small() -> LogSettings {
+    settings(1, MOST_ENTRY_BYTES)
 }
 
 /// Entries 1:1 and 2:1 in term 1, all durable.
@@ -224,13 +231,22 @@ fn wr3_between_two_parts() {
 #[test]
 fn the_operations_come_in_this_order() {
     let plain = [Operation::Write, Operation::Sync];
-    for (ready, record_bytes, expected) in [
-        (ready(1), MOST_ENTRY_BYTES, plain.to_vec()),
-        (ready(2), 100, plain.repeat(2)),
+    let rollover = [
+        Operation::Create,
+        Operation::Write,
+        Operation::Sync,
+        Operation::SyncFolder,
+        Operation::Write,
+        Operation::Sync,
+    ];
+    for (ready, settings, expected) in [
+        (ready(1), large(), plain.to_vec()),
+        (ready(2), settings(u64::MAX, 100), plain.repeat(2)),
+        (ready(1), small(), [&rollover[..], &plain].concat()),
     ] {
         let mut kinds = Vec::new();
         for k in 1.. {
-            let mut log = open(base().disk(), settings(u64::MAX, record_bytes));
+            let mut log = open(base().disk(), settings);
             log.files_mut()
                 .process()
                 .plan(k, Planned { tag: 0, part: 0 });
@@ -247,24 +263,29 @@ fn the_operations_come_in_this_order() {
 #[test]
 fn an_error_at_each_operation_ends_the_log() {
     let ready = ready(2);
-    let mut points = 0;
-    for k in 1.. {
-        let mut log = open(base().disk(), settings(u64::MAX, 100));
-        let planned = Planned { tag: 0, part: HALF };
-        log.files_mut().process().plan_error(k, planned);
-        let first = store_all(&mut log, &ready);
-        if log.files_mut().process().failed().is_none() {
-            break;
+    // Two records; and twice a rollover with its record.
+    for (settings, operations) in [(settings(u64::MAX, 100), 4), (settings(1, 100), 16)] {
+        let mut points = 0;
+        for k in 1.. {
+            let mut log = open(base().disk(), settings);
+            let planned = Planned { tag: 0, part: HALF };
+            log.files_mut().process().plan_error(k, planned);
+            let first = store_all(&mut log, &ready);
+            if log.files_mut().process().failed().is_none() {
+                break;
+            }
+            points += 1;
+            let first = first.unwrap_err();
+            assert_eq!(first.exit_code(), 21);
+            assert_eq!(log.store(ready.hard_state, &ready.entries), Err(first));
+            // Nothing was tried again.
+            assert!(
+                !log.files_mut().process().failed().unwrap().after.files,
+                "a second try at operation {k}"
+            );
         }
-        points += 1;
-        let first = first.unwrap_err();
-        assert_eq!(first.exit_code(), 21);
-        assert_eq!(first.file, segment(1));
-        assert_eq!(log.store(ready.hard_state, &ready.entries), Err(first));
-        // Nothing was tried again.
-        assert!(!log.files_mut().process().failed().unwrap().after.files);
+        assert_eq!(points, operations);
     }
-    assert_eq!(points, 4);
 }
 
 #[test]
@@ -371,8 +392,8 @@ fn settings_out_of_range() {
 }
 
 /// The call fails for this cause, changes nothing, and every later call fails the same way.
-fn cannot_write(folder: &Folder, entries: &[Entry], cause: &Cause) {
-    let mut log = open(folder.disk(), large());
+fn cannot_write(settings: LogSettings, folder: &Folder, entries: &[Entry], cause: &Cause) {
+    let mut log = open(folder.disk(), settings);
     let before = on_disk(log.files_mut());
     let failed = log.store(state(2, None), entries).unwrap_err();
     assert_eq!(&failed.cause, cause);
@@ -383,14 +404,21 @@ fn cannot_write(folder: &Folder, entries: &[Entry], cause: &Cause) {
 #[test]
 fn what_cannot_be_written_ends_the_log() {
     let too_large = command(3, 2, vec![0; 5 << 20]);
-    cannot_write(&base(), &[too_large], &Cause::DoesNotFit);
+    cannot_write(
+        large(),
+        &base(),
+        slice::from_ref(&too_large),
+        &Cause::DoesNotFit,
+    );
+    // Also where a rollover would come first: no segment is created for it.
+    cannot_write(small(), &base(), &[too_large], &Cause::DoesNotFit);
     // The only segment is number 3, and its header has the largest number.
     let mut last = Folder::default();
     last.files
         .insert(crabraft_storage::LOCK.to_owned(), Vec::new());
     last.number = u64::MAX - 1;
     last.header(3);
-    cannot_write(&last, &[], &Cause::Overflow);
+    cannot_write(large(), &last, &[], &Cause::Overflow);
 }
 
 /// The log isn't opened, and the files come back unchanged.
@@ -412,4 +440,132 @@ fn a_log_that_needs_a_repair_is_not_opened() {
     assert_eq!(not_opened(leftover.disk()), OpenError::Unrepaired);
     let refused = not_opened(Folder::default().disk());
     assert!(matches!(refused, OpenError::Refused(refusal) if refusal.reason.code() == "F1"));
+}
+
+/// The crash point of a rollover: the state is the one before the `Ready`.
+fn before_the_record(name: &str, kind: Operation, nth: u32) {
+    let ready = ready(1);
+    let states = states(&ready, false);
+    point(name, small(), &ready, &states, (kind, nth), |_, _| vec![0]);
+}
+
+#[test]
+fn ro1_create_the_next_segment() {
+    before_the_record("RO1", Operation::Create, 1);
+}
+
+#[test]
+fn ro2_write_its_header() {
+    before_the_record("RO2", Operation::Write, 1);
+}
+
+#[test]
+fn ro3_sync_it() {
+    before_the_record("RO3", Operation::Sync, 1);
+}
+
+#[test]
+fn ro4_sync_the_folder() {
+    before_the_record("RO4", Operation::SyncFolder, 1);
+}
+
+#[test]
+fn ro5_write_the_link() {
+    before_the_record("RO5", Operation::Write, 2);
+}
+
+#[test]
+fn ro6_sync_the_old_segment() {
+    before_the_record("RO6", Operation::Sync, 2);
+}
+
+#[test]
+fn ro7_the_first_record() {
+    let ready = ready(1);
+    let states = states(&ready, false);
+    let at = (Operation::Write, 3);
+    point("RO7", small(), &ready, &states, at, |part, _| {
+        all_or_nothing(part)
+    });
+}
+
+/// The whole records of a segment.
+fn records(disk: &Disk, id: u64) -> Vec<(HardState, Content)> {
+    let file = disk.read(&segment(id)).unwrap();
+    let mut records = Vec::new();
+    let mut at = 0;
+    while let Ok(record) = frame(&file, at, id, None) {
+        records.push(content(&record).unwrap());
+        at += record.len;
+    }
+    records
+}
+
+fn kinds(disk: &Disk, id: u64) -> Vec<&'static str> {
+    let kind = |(_, content): &(HardState, Content)| match content {
+        Content::Header(_) => "header",
+        Content::Created => "created",
+        Content::Entries(_) => "entries",
+        Content::Link { .. } => "link",
+        Content::Snapshot { .. } => "snapshot",
+    };
+    records(disk, id).iter().map(kind).collect()
+}
+
+fn segments(disk: &Disk) -> Vec<String> {
+    let listed = disk.list().unwrap().into_iter().map(|file| file.name);
+    listed.filter(|name| name.starts_with("segment-")).collect()
+}
+
+#[test]
+fn every_record_gets_its_own_segment() {
+    let mut log = open(base().disk(), small());
+    for index in 3..6 {
+        let entries = [entry(index, 2)];
+        assert_eq!(log.store(state(2, Some(3)), &entries), Ok(1));
+    }
+    let disk = log.into_files();
+    assert_eq!(segments(&disk), [1, 2, 3, 4].map(segment));
+    assert_eq!(kinds(&disk, 1), ["header", "created", "entries", "link"]);
+    for id in [2, 3] {
+        assert_eq!(kinds(&disk, id), ["header", "entries", "link"]);
+    }
+    assert_eq!(kinds(&disk, 4), ["header", "entries"]);
+    assert_eq!(recovered(&disk).unwrap().entries.len(), 5);
+}
+
+#[test]
+fn a_segment_without_data_is_never_full() {
+    let mut log = open(Folder::new().disk(), small());
+    assert_eq!(log.store(state(1, None), &[]), Ok(0));
+    assert_eq!(segments(&log.into_files()), [segment(1)]);
+    // A restart behind a rollover whose first record was never written.
+    let mut disk = crash_at(small(), &ready(1), Operation::Write, 3, 0);
+    disk.kill();
+    let mut log = open(disk, small());
+    assert_eq!(store_all(&mut log, &ready(1)), Ok(()));
+    assert_eq!(segments(&log.into_files()), [1, 2].map(segment));
+}
+
+#[test]
+fn the_link_and_the_header_repeat_the_last_synced_record() {
+    // Two parts, and a rollover before each.
+    let mut log = open(base().disk(), settings(1, 100));
+    assert_eq!(store_all(&mut log, &ready(2)), Ok(()));
+    let disk = log.into_files();
+    let synced = [
+        (state(1, Some(1)), LogIndex(2), Term(1)),
+        (state(2, Some(3)), LogIndex(3), Term(2)),
+    ];
+    for (id, (hard_state, index, term)) in (1..).zip(synced) {
+        let link = records(&disk, id).pop().unwrap();
+        assert_eq!(link, (hard_state, Content::Link { next: id + 1 }));
+        let (of_header, header) = records(&disk, id + 1).remove(0);
+        let Content::Header(header) = header else {
+            panic!("no header");
+        };
+        assert_eq!(of_header, hard_state);
+        assert_eq!((header.last_index, header.last_term), (index, term));
+        assert_eq!(header.snapshot, None);
+    }
 }

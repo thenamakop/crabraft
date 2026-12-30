@@ -1,9 +1,10 @@
-//! Writing: one record for each sync (Raft design 13.4).
+//! Writing: one record for each sync, and on to a new segment when one is full (Raft design
+//! 13.4).
 
 use crabraft_core::{Entry, HardState, Restored};
 
 use crate::files::{FileError, Files};
-use crate::format::{Content, MOST_ENTRY_BYTES, Place, encode};
+use crate::format::{Content, Header, MOST_ENTRY_BYTES, Place, encode};
 use crate::process::Operation;
 use crate::recovery::{Identity, Tip, decide, segment_name};
 use crate::refusal::{Cause, OpenError, StorageFailed};
@@ -34,10 +35,20 @@ impl LogSettings {
     }
 }
 
+/// The two records of a rollover, as bytes.
+struct Rollover {
+    segment: u64,
+    /// The number of the header. The link has the one before it.
+    number: u64,
+    header: Vec<u8>,
+    link: Vec<u8>,
+}
+
 /// The log of a node that runs.
 #[derive(Debug)]
 pub struct Log<F> {
     files: F,
+    identity: Identity,
     settings: LogSettings,
     /// Where the next record goes, and what the last synced one says.
     tip: Tip,
@@ -58,6 +69,11 @@ fn failed(file: &str, cause: Cause) -> StorageFailed {
         file: file.to_owned(),
         cause,
     }
+}
+
+/// A length as the files count it. No slice is longer.
+fn wide(len: usize) -> u64 {
+    u64::try_from(len).unwrap_or(u64::MAX)
 }
 
 impl<F: Files> Log<F> {
@@ -81,6 +97,7 @@ impl<F: Files> Log<F> {
         }
         let log = Self {
             files,
+            identity: identity.clone(),
             settings,
             tip: found.tip,
             hard_state: HardState {
@@ -135,33 +152,104 @@ impl<F: Files> Log<F> {
         fitting.count().max(1).min(entries.len())
     }
 
+    /// The link and the header of a rollover, encoded before anything is written.
+    fn rollover(&self) -> Result<Rollover, StorageFailed> {
+        let name = segment_name(self.tip.segment);
+        let overflow = || failed(&name, Cause::Overflow);
+        let segment = self.tip.segment.checked_add(1).ok_or_else(overflow)?;
+        let linked = self.tip.number.checked_add(1).ok_or_else(overflow)?;
+        let number = linked.checked_add(1).ok_or_else(overflow)?;
+        // Both say what the last synced record says, never what the new `Ready` does.
+        let header = Content::Header(Header {
+            cluster: self.identity.cluster,
+            node: self.identity.node,
+            members: self.identity.members.clone(),
+            snapshot: self.tip.snapshot,
+            last_index: self.tip.last.0,
+            last_term: self.tip.last.1,
+        });
+        let header_place = Place {
+            segment,
+            position: 0,
+            sequence: number,
+        };
+        let link_place = Place {
+            segment: self.tip.segment,
+            position: self.tip.end,
+            sequence: linked,
+        };
+        let does_not_fit = |_| failed(&name, Cause::DoesNotFit);
+        let link = Content::Link { next: segment };
+        Ok(Rollover {
+            segment,
+            number,
+            header: encode(header_place, self.hard_state, &header).map_err(does_not_fit)?,
+            link: encode(link_place, self.hard_state, &link).map_err(does_not_fit)?,
+        })
+    }
+
+    /// Makes the next segment the one that is written, in the order of rule K8: the link comes
+    /// last, so that it never leads to nothing.
+    fn roll_over(&mut self, rollover: &Rollover) -> Result<(), StorageFailed> {
+        let next = segment_name(rollover.segment);
+        let current = segment_name(self.tip.segment);
+        done(self.files.create(&next), Operation::Create, &next)?;
+        done(
+            self.files.write(&next, 0, &rollover.header),
+            Operation::Write,
+            &next,
+        )?;
+        done(self.files.sync(&next), Operation::Sync, &next)?;
+        done(self.files.sync_folder(), Operation::SyncFolder, &next)?;
+        done(
+            self.files.write(&current, self.tip.end, &rollover.link),
+            Operation::Write,
+            &current,
+        )?;
+        done(self.files.sync(&current), Operation::Sync, &current)?;
+
+        self.tip.segment = rollover.segment;
+        self.tip.end = wide(rollover.header.len());
+        self.tip.number = rollover.number;
+        self.tip.holds_data = false;
+        Ok(())
+    }
+
     fn write_record(
         &mut self,
         hard_state: HardState,
         entries: &[Entry],
     ) -> Result<usize, StorageFailed> {
         let taken = entries.get(..self.fit(entries)).unwrap_or(entries);
-        let name = segment_name(self.tip.segment);
+        // A segment is full only with data in it, so that a new one never is.
+        let full = self.tip.end >= self.settings.segment_bytes && self.tip.holds_data;
+        let rollover = full.then(|| self.rollover()).transpose()?;
+        // Behind the new header, or behind the last record.
+        let (segment, at, last) = match &rollover {
+            Some(next) => (next.segment, wide(next.header.len()), next.number),
+            None => (self.tip.segment, self.tip.end, self.tip.number),
+        };
+        let name = segment_name(segment);
         // Everything that can't be written is found before anything is.
-        let number = self
-            .tip
-            .number
+        let number = last
             .checked_add(1)
             .ok_or_else(|| failed(&name, Cause::Overflow))?;
         let place = Place {
-            segment: self.tip.segment,
-            position: self.tip.end,
+            segment,
+            position: at,
             sequence: number,
         };
         let record = encode(place, hard_state, &Content::Entries(taken.to_vec()))
             .map_err(|_| failed(&name, Cause::DoesNotFit))?;
-        let end = u64::try_from(record.len())
-            .ok()
-            .and_then(|len| self.tip.end.checked_add(len))
+        let end = at
+            .checked_add(wide(record.len()))
             .ok_or_else(|| failed(&name, Cause::Overflow))?;
 
+        if let Some(next) = &rollover {
+            self.roll_over(next)?;
+        }
         done(
-            self.files.write(&name, self.tip.end, &record),
+            self.files.write(&name, at, &record),
             Operation::Write,
             &name,
         )?;
