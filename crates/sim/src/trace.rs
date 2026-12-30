@@ -560,6 +560,12 @@ fn put_crash(
             Operation::Sync => 2,
             Operation::Message => 3,
             Operation::Answer => 4,
+            Operation::Create => 5,
+            Operation::SetLen => 6,
+            Operation::SyncFolder => 7,
+            Operation::SyncParent => 8,
+            Operation::Delete => 9,
+            Operation::MakeFolder => 10,
         };
         (number, kind)
     });
@@ -1087,6 +1093,12 @@ mod tests {
             (Operation::Sync, 2),
             (Operation::Message, 3),
             (Operation::Answer, 4),
+            (Operation::Create, 5),
+            (Operation::SetLen, 6),
+            (Operation::SyncFolder, 7),
+            (Operation::SyncParent, 8),
+            (Operation::Delete, 9),
+            (Operation::MakeFolder, 10),
         ];
         for (kind, number) in kinds {
             let fields = [&head[..], &n(9), &[number], &[1], &len(0)];

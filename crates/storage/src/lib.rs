@@ -25,6 +25,6 @@ mod record;
 
 pub use files::{FileError, FileErrorKind, Files, FolderSync, LOCK, Listed};
 pub use mem::{LogOp, MemLog, StorageError};
-pub use process::{Crashed, Operation, Planned, Process};
+pub use process::{After, Crashed, Failed, Operation, Planned, Process, Turn, part_of};
 pub use real::RealFiles;
 pub use record::{Body, Record, SnapshotKind, replay};

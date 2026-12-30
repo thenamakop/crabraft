@@ -746,7 +746,8 @@ impl Sim {
         if k == 0 {
             self.end_process(id, number, None);
         } else {
-            node.process().plan(k, Planned { tag: number, done });
+            let part = if done { u64::MAX } else { 0 };
+            node.process().plan(k, Planned { tag: number, part });
         }
     }
 
@@ -1088,10 +1089,10 @@ impl Sim {
             let process = node.process();
             outbox
                 .messages
-                .retain(|_| process.operate(Operation::Message));
+                .retain(|_| process.operate(Operation::Message).done());
             outbox
                 .answers
-                .retain(|_| process.operate(Operation::Answer));
+                .retain(|_| process.operate(Operation::Answer).done());
             if let Some(crashed) = process.crashed() {
                 return self.crashed_step(id, outbox, crashed);
             }

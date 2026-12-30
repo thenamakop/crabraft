@@ -34,7 +34,7 @@ impl MemLog {
     /// # Errors
     /// If the planted failure is due, or the record before it isn't synced.
     pub fn write(&mut self, record: Record) -> Result<(), StorageError> {
-        if !self.process.operate(Operation::Write) {
+        if !self.process.operate(Operation::Write).done() {
             return Err(StorageError::Failed(LogOp::Write));
         }
         self.run(LogOp::Write)?;
@@ -50,7 +50,7 @@ impl MemLog {
     /// # Errors
     /// If the planted failure is due. The record then stays unsynced.
     pub fn sync(&mut self) -> Result<(), StorageError> {
-        if !self.process.operate(Operation::Sync) {
+        if !self.process.operate(Operation::Sync).done() {
             return Err(StorageError::Failed(LogOp::Sync));
         }
         self.run(LogOp::Sync)?;
@@ -170,7 +170,8 @@ mod tests {
     /// the `k`-th of the two.
     fn crashed_at(k: u64, done: bool) -> (usize, usize) {
         let mut log = MemLog::default();
-        log.process().plan(k, Planned { tag: 0, done });
+        let part = if done { u64::MAX } else { 0 };
+        log.process().plan(k, Planned { tag: 0, part });
         let written = log.write(record(1));
         let synced = written.and_then(|()| log.sync());
         assert_eq!(synced.is_ok(), k == 2 && done, "nothing works after it");
