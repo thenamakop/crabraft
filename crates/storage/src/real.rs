@@ -8,11 +8,11 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::files::{FileError, FileErrorKind, Files, FolderSync, Listed};
+use crate::files::{FileError, FileErrorKind, Files, FolderSync, LOCK, Listed};
 
 /// One node folder on a real file system.
 #[derive(Debug)]
@@ -23,6 +23,8 @@ pub struct RealFiles {
     /// to descriptors that were open when the data was written (`fsync(2)`). Closing and
     /// opening again could hide the failure from rule K2.
     changed: BTreeMap<String, File>,
+    /// The open `LOCK`, once the lock is taken. Closing it ends the lock.
+    lock: Option<File>,
 }
 
 impl RealFiles {
@@ -31,6 +33,7 @@ impl RealFiles {
         Self {
             folder: folder.into(),
             changed: BTreeMap::new(),
+            lock: None,
         }
     }
 
@@ -111,6 +114,26 @@ impl Files for RealFiles {
 
     fn read(&self, name: &str) -> Result<Vec<u8>, FileError> {
         fs::read(self.folder.join(name)).map_err(FileError::from)
+    }
+
+    fn lock(&mut self) -> Result<(), FileError> {
+        if self.lock.is_some() {
+            return Ok(());
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .open(self.folder.join(LOCK))?;
+        match file.try_lock() {
+            Ok(()) => {
+                self.lock = Some(file);
+                Ok(())
+            }
+            Err(TryLockError::WouldBlock) => Err(FileError {
+                kind: FileErrorKind::LockHeld,
+                message: "the lock is held".to_owned(),
+            }),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
     }
 }
 

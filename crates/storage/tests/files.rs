@@ -11,9 +11,16 @@ use std::fmt::Debug;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crabraft_storage::{FileError, FileErrorKind, Files, FolderSync, RealFiles};
+use crabraft_storage::{FileError, FileErrorKind, Files, FolderSync, LOCK, RealFiles};
 
-use FileErrorKind::{AlreadyExists, NotFound};
+use FileErrorKind::{AlreadyExists, LockHeld, NotFound};
+
+/// What another user of the same folder does with the lock.
+#[derive(Clone, Copy)]
+enum Other {
+    Locks,
+    Leaves,
+}
 
 /// A folder of its own for one test, which doesn't exist yet.
 fn folder(test: &str) -> PathBuf {
@@ -39,7 +46,10 @@ fn named(list: &[(&str, u64)]) -> Vec<(String, u64)> {
     owned.collect()
 }
 
-fn list_of_steps(files: &mut impl Files) {
+fn list_of_steps<F: Files>(
+    files: &mut F,
+    mut other: impl FnMut(&mut F, Other) -> Result<(), FileError>,
+) {
     // There is no folder yet.
     assert_eq!(kind(files.list()), NotFound);
     assert_eq!(kind(files.create("a")), NotFound);
@@ -88,11 +98,37 @@ fn list_of_steps(files: &mut impl Files) {
     assert_eq!(names(files), named(&[("b", 0), ("c", 0)]));
     files.create("a").unwrap();
     assert_eq!(files.read("a").unwrap(), b"");
+
+    // Taking the lock never creates its file.
+    assert_eq!(kind(files.lock()), NotFound);
+    assert_eq!(names(files), named(&[("a", 0), ("b", 0), ("c", 0)]));
+    files.create(LOCK).unwrap();
+    // While another user holds it, we don't get it.
+    other(files, Other::Locks).unwrap();
+    assert_eq!(kind(files.lock()), LockHeld);
+    other(files, Other::Leaves).unwrap();
+    // We get it, a second call is fine, and now the other one doesn't.
+    files.lock().unwrap();
+    files.lock().unwrap();
+    assert_eq!(kind(other(files, Other::Locks)), LockHeld);
 }
 
 #[test]
 fn real_files_follow_the_list() {
-    list_of_steps(&mut RealFiles::new(folder("real_files_follow_the_list")));
+    let folder = folder("real_files_follow_the_list");
+    let mut second = None;
+    list_of_steps(&mut RealFiles::new(&folder), |_, what| match what {
+        Other::Locks => {
+            let mut files = RealFiles::new(&folder);
+            let locked = files.lock();
+            second = Some(files);
+            locked
+        }
+        Other::Leaves => {
+            second = None;
+            Ok(())
+        }
+    });
 }
 
 #[test]

@@ -23,7 +23,7 @@ mod process;
 mod real;
 mod record;
 
-pub use files::{FileError, FileErrorKind, Files, FolderSync, Listed};
+pub use files::{FileError, FileErrorKind, Files, FolderSync, LOCK, Listed};
 pub use mem::{LogOp, MemLog, StorageError};
 pub use process::{Crashed, Operation, Planned, Process};
 pub use real::RealFiles;

@@ -1,6 +1,9 @@
 //! The file operations that the log works on (Sim 7.1). Real files and the simulated disk
 //! provide them, and one list of steps shows that both behave the same.
 
+/// The file whose lock a running node holds.
+pub const LOCK: &str = "LOCK";
+
 /// The operations on one node folder. Every name is a name inside that folder.
 ///
 /// There is no rename, because the log doesn't need it.
@@ -69,6 +72,18 @@ pub trait Files {
     /// # Errors
     /// See the trait.
     fn read(&self, name: &str) -> Result<Vec<u8>, FileError>;
+
+    /// Takes the lock of the folder, on the file [`LOCK`]. The file has to exist: taking the
+    /// lock never creates it.
+    ///
+    /// A second call on the same object does nothing and succeeds, so a start in the process
+    /// that has just created a node works with the same object. The lock ends when the object
+    /// is dropped; on the simulated disk, when the start of the node ends by a kill or a
+    /// power failure. Every other user of the folder gets `LockHeld` while this one has it.
+    ///
+    /// # Errors
+    /// See the trait.
+    fn lock(&mut self) -> Result<(), FileError>;
 }
 
 /// What a sync of a folder did. Windows has no such sync, and a node goes on there: it is
@@ -98,5 +113,6 @@ pub struct FileError {
 pub enum FileErrorKind {
     NotFound,
     AlreadyExists,
+    LockHeld,
     Other,
 }
