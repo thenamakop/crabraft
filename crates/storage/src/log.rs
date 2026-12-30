@@ -57,7 +57,7 @@ pub struct Log<F> {
     reported: Vec<StorageFailed>,
 }
 
-fn done<T>(
+pub(crate) fn done<T>(
     result: Result<T, FileError>,
     operation: Operation,
     file: &str,
@@ -65,7 +65,7 @@ fn done<T>(
     result.map_err(|error| failed(file, Cause::Operation(operation, error)))
 }
 
-fn failed(file: &str, cause: Cause) -> StorageFailed {
+pub(crate) fn failed(file: &str, cause: Cause) -> StorageFailed {
     StorageFailed {
         file: file.to_owned(),
         cause,

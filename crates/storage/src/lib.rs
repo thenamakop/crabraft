@@ -29,7 +29,7 @@ mod record;
 mod recovery;
 mod refusal;
 
-pub use create::fingerprint;
+pub use create::{create, fingerprint};
 pub use files::{FileError, FileErrorKind, Files, FolderSync, LOCK, Listed};
 pub use log::{BadSettings, Log, LogSettings};
 pub use mem::{LogOp, MemLog, StorageError};
@@ -37,4 +37,4 @@ pub use process::{After, Crashed, Failed, Operation, Planned, Process, Turn, par
 pub use real::RealFiles;
 pub use record::{Body, Record, Rule, SnapshotKind, replay};
 pub use recovery::{Found, Identity, decide, recover};
-pub use refusal::{Cause, OpenError, Reason, Refusal, StorageFailed};
+pub use refusal::{Cause, CreateError, OpenError, Reason, Refusal, StorageFailed};

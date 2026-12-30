@@ -15,9 +15,9 @@ use crate::record::{Body, Rule, State};
 use crate::refusal::{Reason, Refusal};
 
 /// The length of a header record. The record behind it starts here.
-const HEADER_LEN: u64 = 202;
+pub(crate) const HEADER_LEN: u64 = 202;
 /// The length of segment 1 with its header and the created record (H).
-const NEW_LOG_LEN: u64 = 252;
+pub(crate) const NEW_LOG_LEN: u64 = 252;
 /// The length of the shortest record.
 const SHORTEST: u64 = 50;
 

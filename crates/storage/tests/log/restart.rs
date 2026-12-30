@@ -213,55 +213,65 @@ const BEFORE_STEP_5: u64 = 7;
 const ALL: u64 = 10;
 
 /// A disk that notes every operation that changes something.
-struct Noted {
-    disk: Disk,
-    operations: Vec<String>,
+pub(crate) struct Noted {
+    pub(crate) disk: Disk,
+    pub(crate) operations: Vec<(Operation, String)>,
+    /// A complete creation that another process finishes before the lock is taken.
+    pub(crate) rival: Option<Folder>,
 }
 
 impl Noted {
-    fn note(&mut self, operation: &str, name: &str) {
-        self.operations.push(format!("{operation} {name}"));
+    pub(crate) fn new(disk: Disk) -> Self {
+        Self {
+            disk,
+            operations: Vec::new(),
+            rival: None,
+        }
+    }
+
+    fn note(&mut self, operation: Operation, name: &str) {
+        self.operations.push((operation, name.to_owned()));
     }
 }
 
 impl Files for Noted {
     fn make_folder(&mut self) -> Result<(), FileError> {
-        self.note("make_folder", "");
+        self.note(Operation::MakeFolder, "");
         self.disk.make_folder()
     }
 
     fn create(&mut self, name: &str) -> Result<(), FileError> {
-        self.note("create", name);
+        self.note(Operation::Create, name);
         self.disk.create(name)
     }
 
     fn write(&mut self, name: &str, at: u64, bytes: &[u8]) -> Result<(), FileError> {
-        self.note("write", name);
+        self.note(Operation::Write, name);
         self.disk.write(name, at, bytes)
     }
 
     fn set_len(&mut self, name: &str, len: u64) -> Result<(), FileError> {
-        self.note("set_len", name);
+        self.note(Operation::SetLen, name);
         self.disk.set_len(name, len)
     }
 
     fn sync(&mut self, name: &str) -> Result<(), FileError> {
-        self.note("sync", name);
+        self.note(Operation::Sync, name);
         self.disk.sync(name)
     }
 
     fn sync_folder(&mut self) -> Result<FolderSync, FileError> {
-        self.note("sync_folder", "");
+        self.note(Operation::SyncFolder, "");
         self.disk.sync_folder()
     }
 
     fn sync_parent(&mut self) -> Result<FolderSync, FileError> {
-        self.note("sync_parent", "");
+        self.note(Operation::SyncParent, "");
         self.disk.sync_parent()
     }
 
     fn delete(&mut self, name: &str) -> Result<(), FileError> {
-        self.note("delete", name);
+        self.note(Operation::Delete, name);
         self.disk.delete(name)
     }
 
@@ -274,17 +284,20 @@ impl Files for Noted {
     }
 
     fn lock(&mut self) -> Result<(), FileError> {
+        for (name, bytes) in self.rival.take().into_iter().flat_map(|rival| rival.files) {
+            if name != LOCK {
+                self.disk.create(&name)?;
+                self.disk.write(&name, 0, &bytes)?;
+                self.disk.sync(&name)?;
+            }
+        }
         self.disk.lock()
     }
 }
 
 /// What a start on this folder does, in its order.
-fn operations(folder: &Folder) -> Vec<String> {
-    let noted = Noted {
-        disk: folder.disk(),
-        operations: Vec::new(),
-    };
-    let log = Log::open(noted, &identity(), large())
+fn operations(folder: &Folder) -> Vec<(Operation, String)> {
+    let log = Log::open(Noted::new(folder.disk()), &identity(), large())
         .map_err(|(error, _)| error)
         .unwrap()
         .0;
@@ -293,24 +306,21 @@ fn operations(folder: &Folder) -> Vec<String> {
 
 #[test]
 fn the_steps_come_in_their_order() {
-    let names = |list: &[(&str, &str)]| -> Vec<String> {
-        list.iter()
-            .map(|(operation, name)| format!("{operation} {name}"))
-            .collect()
-    };
+    use Operation::{Delete, SetLen, Sync, SyncFolder, Write};
     let [one, two, four, five] = [1, 2, 4, 5].map(segment);
-    let expected = names(&[
-        ("set_len", &five),
-        ("sync", &five),
-        ("delete", &five),
-        ("sync_folder", ""),
-        ("set_len", &four),
-        ("write", &four),
-        ("sync", &four),
-        ("delete", &one),
-        ("delete", &two),
-        ("delete", UNUSED),
-    ]);
+    let expected = [
+        (SetLen, five.as_str()),
+        (Sync, &five),
+        (Delete, &five),
+        (SyncFolder, ""),
+        (SetLen, &four),
+        (Write, &four),
+        (Sync, &four),
+        (Delete, &one),
+        (Delete, &two),
+        (Delete, UNUSED),
+    ]
+    .map(|(operation, name)| (operation, name.to_owned()));
     assert_eq!(operations(&everything()), expected);
     let left = open(everything().disk(), large()).into_files().list();
     let left: Vec<String> = left.unwrap().into_iter().map(|file| file.name).collect();

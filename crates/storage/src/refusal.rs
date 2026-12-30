@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crabraft_core::{LogIndex, Term};
+use crabraft_core::{ConfigError, LogIndex, Term};
 
 use crate::files::FileError;
 use crate::process::Operation;
@@ -192,10 +192,14 @@ impl fmt::Display for Identity {
     }
 }
 
-/// Why a write failed.
+/// Why storage failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cause {
     Operation(Operation, FileError),
+    /// The folder couldn't be listed, or a file couldn't be read.
+    Read(FileError),
+    /// The lock couldn't be taken, and nobody holds it.
+    Lock(FileError),
     /// The content is larger than a record.
     DoesNotFit,
     /// A record number, a segment id or a length would be above the largest number.
@@ -226,4 +230,25 @@ impl StorageFailed {
     pub fn exit_code(&self) -> u8 {
         21
     }
+}
+
+/// Why a node wasn't created.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CreateError {
+    /// The member list is wrong. Nothing was touched.
+    #[error(transparent)]
+    Members(ConfigError),
+    /// Another process holds the lock.
+    #[error("another process is using the folder")]
+    InUse,
+    /// The folder may have held a vote (rule N3). Nothing was changed.
+    #[error("the folder already holds data: {found}")]
+    Used { found: String },
+    /// An operation failed. Creating again is allowed.
+    #[error(transparent)]
+    Failed(#[from] StorageFailed),
+    /// A sync of the folder or of its parent failed. The folder has to be deleted before
+    /// creating again (Raft design 13.8).
+    #[error(transparent)]
+    NotDurable(StorageFailed),
 }
