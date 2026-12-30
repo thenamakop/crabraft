@@ -460,9 +460,8 @@ fn only_the_names_that_a_node_writes_are_unused_snapshots() {
     for name in look_alikes.into_iter().chain([UNUSED]) {
         folder.files.insert(name.to_owned(), vec![1; 4]);
     }
-    let names = |listed: Vec<Listed>| -> Vec<String> {
-        listed.into_iter().map(|file| file.name).collect()
-    };
+    let names =
+        |listed: Vec<Listed>| -> Vec<String> { listed.into_iter().map(|file| file.name).collect() };
     let mut expected = vec![LOCK.to_owned(), segment(1)];
     expected.extend(look_alikes.map(str::to_owned));
     expected.sort();
