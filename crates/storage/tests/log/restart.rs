@@ -5,8 +5,8 @@ use crabraft_core::Restored;
 use crabraft_storage::disk::{Disk, Rules};
 use crabraft_storage::format::{Content, MOST_ENTRY_BYTES};
 use crabraft_storage::{
-    FileError, Files, FolderSync, LOCK, Listed, Log, OpenError, Operation, Planned, RealFiles,
-    StorageFailed,
+    FileError, FileErrorKind, Files, FolderSync, LOCK, Listed, Log, OpenError, Operation, Planned,
+    RealFiles, StorageFailed,
 };
 
 use crate::folders::{Folder, command, entry, identity, on_disk, segment, state};
@@ -220,6 +220,18 @@ pub(crate) struct Noted {
     pub(crate) rival: Option<Folder>,
     /// Another process makes `LOCK` and takes it just before it is created here.
     pub(crate) rival_locks_first: bool,
+    /// The folder can't be listed.
+    pub(crate) unlisted: bool,
+    /// This file can't be read.
+    pub(crate) unreadable: Option<String>,
+}
+
+/// What a file system says when it won't list or read.
+pub(crate) fn denied() -> FileError {
+    FileError {
+        kind: FileErrorKind::Other,
+        message: "permission denied".to_owned(),
+    }
 }
 
 impl Noted {
@@ -229,6 +241,8 @@ impl Noted {
             operations: Vec::new(),
             rival: None,
             rival_locks_first: false,
+            unlisted: false,
+            unreadable: None,
         }
     }
 
@@ -283,10 +297,16 @@ impl Files for Noted {
     }
 
     fn list(&self) -> Result<Vec<Listed>, FileError> {
+        if self.unlisted {
+            return Err(denied());
+        }
         self.disk.list()
     }
 
     fn read(&self, name: &str) -> Result<Vec<u8>, FileError> {
+        if self.unreadable.as_deref() == Some(name) {
+            return Err(denied());
+        }
         self.disk.read(name)
     }
 

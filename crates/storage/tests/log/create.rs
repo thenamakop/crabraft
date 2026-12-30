@@ -5,15 +5,16 @@ use std::collections::BTreeSet;
 
 use crabraft_core::{ConfigError, NodeId, Restored};
 use crabraft_storage::disk::{Disk, Rules};
+use crabraft_storage::format::Content;
 use crabraft_storage::{
-    Cause, CreateError, Files, Identity, Log, Operation, Planned, RealFiles, StorageFailed, create,
-    decide, fingerprint,
+    Cause, CreateError, Files, Identity, LOCK, Log, Operation, Planned, RealFiles, StorageFailed,
+    create, decide, fingerprint,
 };
 
 use crate::folders::{
-    Folder, agrees_with_creation, empty, identity, on_disk, on_files, refuses, segment,
+    Folder, agrees_with_creation, empty, identity, on_disk, on_files, refuses, segment, state,
 };
-use crate::restart::Noted;
+use crate::restart::{Noted, denied};
 use crate::writing::{FAILURES, HALF, PARTS, large, open, power_failure};
 
 #[test]
@@ -443,6 +444,61 @@ fn the_folder_is_looked_at_again_under_the_lock() {
     assert_eq!(result, Err(used(&created)));
     noted.disk.kill();
     assert_eq!(on_disk(&noted.disk), on_disk(&Folder::new().disk()));
+}
+
+/// What creation says when it couldn't look, and it must not have touched anything.
+fn could_not_look(mut noted: Noted, file: &str) {
+    let before = on_disk(&noted.disk);
+    let failed = StorageFailed {
+        file: file.to_owned(),
+        cause: Cause::Read(denied()),
+    };
+    assert_eq!(
+        create(&mut noted, &identity()),
+        Err(CreateError::Failed(failed))
+    );
+    assert_eq!(noted.operations, []);
+    assert_eq!(on_disk(&noted.disk), before);
+}
+
+#[test]
+fn a_folder_that_cannot_be_listed_is_not_taken_for_empty() {
+    let mut noted = Noted::new(Folder::new().disk());
+    noted.unlisted = true;
+    could_not_look(noted, "");
+}
+
+#[test]
+fn a_segment_that_cannot_be_read_is_not_deleted() {
+    // Readable, it would be made again.
+    let mut folder = Folder::new();
+    folder.damage(1, CREATED);
+    let mut noted = Noted::new(folder.disk());
+    noted.unreadable = Some(segment(1));
+    could_not_look(noted, &segment(1));
+}
+
+/// Another creation gets as far as its header between the first look and the lock, and ends.
+#[test]
+fn an_unfinished_segment_that_appears_before_the_lock_is_replaced() {
+    let mut rival = Folder::default();
+    rival.header(1);
+    let mut noted = Noted::new(Disk::new(Rules::Posix));
+    noted.rival = Some(rival);
+    create(&mut noted, &identity()).unwrap();
+    noted.disk.kill();
+    assert_eq!(on_disk(&noted.disk), on_disk(&Folder::new().disk()));
+}
+
+#[test]
+fn a_created_record_counts_whatever_its_number_is() {
+    let mut folder = Folder::default();
+    folder.files.insert(LOCK.to_owned(), Vec::new());
+    folder.header(1);
+    folder.number = 4;
+    folder.put(1, state(0, None), &Content::Created);
+    let created = format!("a created record in {}", segment(1));
+    assert_eq!(refused("used_numbered", &folder), used(&created));
 }
 
 #[test]
