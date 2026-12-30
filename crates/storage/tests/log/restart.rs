@@ -9,7 +9,9 @@ use crabraft_storage::{
     RealFiles, StorageFailed,
 };
 
-use crate::folders::{Folder, command, entry, identity, on_disk, segment, state};
+use crate::folders::{
+    Folder, agrees_with_creation, command, entry, identity, on_disk, segment, state,
+};
 use crate::writing::{
     FAILURES, PARTS, base, large, open, power_failure, recovered, segments, settings,
 };
@@ -163,6 +165,7 @@ fn a_used_node_with_everything_damaged_is_refused_unchanged() {
         panic!("{error}");
     };
     assert_eq!(refusal.reason.code(), "F4");
+    agrees_with_creation(&disk, &refusal);
 }
 
 /// Behind a link, the next segment with its header and a torn first record.

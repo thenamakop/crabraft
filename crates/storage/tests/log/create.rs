@@ -346,6 +346,7 @@ fn a_used_folder_is_refused_unchanged() {
     }
     let refusal = decide(&mut folder.disk(), &identity()).unwrap_err();
     assert_eq!(refusal.reason.code(), "F4");
+    agrees_with_creation(&folder.disk(), &refusal);
     assert_eq!(refused("used_damaged", &folder), used(&long));
 }
 
