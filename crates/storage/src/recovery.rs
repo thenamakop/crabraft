@@ -232,11 +232,14 @@ impl Reading<'_> {
     /// link, and where its last valid record ends.
     fn segment(&mut self, segment: u64, file: &[u8]) -> Result<(bool, u64), Refusal> {
         let mut at = 0;
+        // Where the record written last starts and ends, of those in this segment. Its bytes
+        // are copied once, at the end: only the last one of the log is written again.
+        let mut written = None;
         self.holds_data = false;
-        loop {
+        let linked = loop {
             let required = at == 0 || (segment == 1 && at == HEADER_LEN);
             if at == wide(file.len()) && !required {
-                return Ok((false, at));
+                break false;
             }
             let expected = self.number.map(|_| self.next_number());
             let found = match frame(file, at, segment, expected) {
@@ -254,25 +257,29 @@ impl Reading<'_> {
                         let name = segment_name(segment);
                         return Err(self.refuse(reason, name, Some(at), expected, found));
                     }
-                    return Ok((false, at));
+                    break false;
                 }
             };
             let header_behind_link = at == 0 && self.number.is_some();
             let linked = self.record(segment, at, &found)?;
             let end = at.saturating_add(found.len);
             if !header_behind_link {
-                self.written = Written {
-                    segment,
-                    at,
-                    bytes: bytes_between(file, at, end).to_vec(),
-                };
+                written = Some((at, end));
             }
             at = end;
             // A valid link ends its segment. What is behind it is ignored.
             if linked {
-                return Ok((true, at));
+                break true;
             }
+        };
+        if let Some((from, to)) = written {
+            self.written = Written {
+                segment,
+                at: from,
+                bytes: bytes_between(file, from, to).to_vec(),
+            };
         }
+        Ok((linked, at))
     }
 
     /// Checks one valid record and takes it over. Says whether it is a link.
