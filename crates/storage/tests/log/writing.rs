@@ -1,5 +1,6 @@
 //! Writing one record for each sync, rollover, and their crash points (Raft design 13.4 and 14).
 
+use std::collections::BTreeSet;
 use std::slice;
 
 use crabraft_core::{Entry, HardState, LogIndex, Restored, Term};
@@ -133,11 +134,19 @@ fn power_failure(disk: &mut Disk, seed: u64) {
     disk.power_failure(&mut |n| rng.next_u64() % n);
 }
 
-/// The start gives one of the allowed states and never refuses.
-fn check(point: &str, disk: &Disk, allowed: &[Restored]) {
+/// Every wrong start of a crash point, each kind once, so that the first one hides no other.
+type Problems = BTreeSet<String>;
+
+/// The start gives one of the allowed states and never refuses. Anything else is noted.
+fn check(point: &str, disk: &Disk, allowed: &[Restored], problems: &mut Problems) {
     match recovered(disk) {
-        Ok(found) => assert!(allowed.contains(&found), "{point}: started with {found:?}"),
-        Err(refusal) => panic!("{point}: refused with {}", refusal.reason.code()),
+        Ok(found) if allowed.contains(&found) => {}
+        Ok(found) => {
+            problems.insert(format!("{point}: started with {found:?}"));
+        }
+        Err(refusal) => {
+            problems.insert(format!("{point}: refused with {}", refusal.reason.code()));
+        }
     }
 }
 
@@ -155,20 +164,22 @@ fn point(
     let pick = |numbers: Vec<usize>| -> Vec<Restored> {
         numbers.into_iter().map(|n| states[n].clone()).collect()
     };
+    let mut problems = Problems::new();
     for part in PARTS {
         let crashed = crash_at(settings, ready, kind, nth, part);
         let mut disk = crashed.clone();
         disk.kill();
-        check(name, &disk, &pick(allowed(part, false)));
+        check(name, &disk, &pick(allowed(part, false)), &mut problems);
         for seed in 0..FAILURES {
             let mut disk = crashed.clone();
             power_failure(&mut disk, seed);
-            check(name, &disk, &pick(allowed(part, true)));
+            check(name, &disk, &pick(allowed(part, true)), &mut problems);
         }
         let mut disk = fail_at(settings, ready, kind, nth, part);
         disk.kill();
-        check(name, &disk, &pick(allowed(part, false)));
+        check(name, &disk, &pick(allowed(part, false)), &mut problems);
     }
+    assert_eq!(problems, Problems::new());
 }
 
 /// The record that is written is there only if every byte of it is.
@@ -220,12 +231,14 @@ fn wr3_between_two_parts() {
     let disk = log.into_files();
     let mut killed = disk.clone();
     killed.kill();
-    check("WR3", &killed, &states[1..2]);
+    let mut problems = Problems::new();
+    check("WR3", &killed, &states[1..2], &mut problems);
     for seed in 0..FAILURES {
         let mut failed = disk.clone();
         power_failure(&mut failed, seed);
-        check("WR3", &failed, &states[1..2]);
+        check("WR3", &failed, &states[1..2], &mut problems);
     }
+    assert_eq!(problems, Problems::new());
 }
 
 #[test]
