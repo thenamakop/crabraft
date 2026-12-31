@@ -193,6 +193,16 @@ fn went_on(node: NodeId, failed: &Failed, step: Option<&Step>) -> Option<Failure
     })
 }
 
+/// Whether a start ended for the injected error: the recovery says that storage failed, and
+/// it did nothing behind the error. Any other start that met one is judged by `went_on`.
+fn ended_for_it(outcome: &Started, failed: &Failed) -> bool {
+    let storage_failed = matches!(
+        outcome,
+        Err(stopped) if matches!(stopped.error, StartError::Open(OpenError::Failed(_)))
+    );
+    storage_failed && failed.after == After::default()
+}
+
 /// A message, or a copy of one, that a hold keeps back.
 #[derive(Debug)]
 struct Held {
@@ -1134,10 +1144,7 @@ impl Sim {
             return Ok(Some(outcome));
         };
         match outcome {
-            Err(stopped)
-                if matches!(stopped.error, StartError::Open(OpenError::Failed(_)))
-                    && failed.after == After::default() =>
-            {
+            Err(stopped) if ended_for_it(&outcome, &failed) => {
                 self.judge_start(id, start, synced)?;
                 self.tell(id, failed);
                 self.write(trace::Event::Start {
@@ -2323,6 +2330,78 @@ mod tests {
         let proposed = sim.propose(leader, vec![1]).map(drop);
         let ran = proposed.and_then(|()| sim.run_until(sim.now + 10 * TICK, |_| false).map(drop));
         assert_eq!(broken(ran), Property::Recoverable);
+    }
+
+    /// The rule has two halves: a node that ends for the error has gone on too, if it did
+    /// anything between the error and its end (Sim 8.5).
+    #[test]
+    fn a_node_that_ends_late_after_an_error_has_gone_on() {
+        let (mut sim, leader) = gone_on();
+        let (node, _) = sim.up(leader, None).unwrap();
+        let mut failed = node.files_mut().process().failed().unwrap();
+        let step = Step::Ended(Ended::Storage(storage_error()));
+        failed.after = After::default();
+        assert!(went_on(leader, &failed, Some(&step)).is_none());
+        for after in after_each_alone() {
+            failed.after = after;
+            let verdict = went_on(leader, &failed, Some(&step));
+            assert!(verdict.is_some(), "{after:?}");
+        }
+    }
+
+    /// The same two halves for a start, which has no steps.
+    #[test]
+    fn a_start_that_did_something_after_an_error_has_not_ended_for_it() {
+        let (mut sim, leader) = gone_on();
+        let (node, _) = sim.up(leader, None).unwrap();
+        let mut failed = node.files_mut().process().failed().unwrap();
+        let identity = sim.identity(leader);
+        let disk = holding(&identity, &[]).unwrap();
+        let outcome: Started = Err(StartFailed {
+            error: StartError::Open(OpenError::Failed(storage_error())),
+            files: WatchedDisk::new(disk, identity),
+        });
+        failed.after = After::default();
+        assert!(ended_for_it(&outcome, &failed));
+        for after in after_each_alone() {
+            failed.after = after;
+            assert!(!ended_for_it(&outcome, &failed), "{after:?}");
+        }
+    }
+
+    fn storage_error() -> crabraft_storage::StorageFailed {
+        crabraft_storage::StorageFailed {
+            file: String::new(),
+            cause: crabraft_storage::Cause::DoesNotFit,
+        }
+    }
+
+    /// Each of the three things that a node can do after an error, alone.
+    fn after_each_alone() -> [After; 3] {
+        [0, 1, 2].map(|number| After {
+            files: number == 0,
+            messages: number == 1,
+            answers: number == 2,
+        })
+    }
+
+    /// The last look at every disk is the only one that sees damage after the last sync.
+    #[test]
+    fn a_changed_byte_is_found_at_the_end_of_a_run() {
+        for up in [true, false] {
+            let (mut sim, leader, _, _) = led();
+            if !up {
+                sim.crash(leader, false, 0);
+            }
+            let disk = if up {
+                sim.up(leader, None).unwrap().0.files_mut().disk_mut()
+            } else {
+                let slot = sim.nodes.get_mut(&leader).unwrap();
+                slot.disk.as_mut().unwrap().disk_mut()
+            };
+            change_a_byte(disk);
+            assert_eq!(broken(sim.check_all()), Property::Recoverable, "up: {up}");
+        }
     }
 
     /// Self-test 3.
