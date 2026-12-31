@@ -202,7 +202,9 @@ fn after_a_failed_sync_a_restart_makes_the_record_durable() {
     assert_eq!(sim.durable(node), Some(Restored::default()));
     let read = sim.found(node).unwrap();
     assert_ne!(read, Restored::default(), "the record is written");
-    sim.run_until(store + 2 * TICK, |_| false).unwrap();
+    // The message of a failure names the property, which the debug form doesn't.
+    let restarted = sim.run_until(store + 2 * TICK, |_| false);
+    restarted.unwrap_or_else(|failure| panic!("{failure}"));
     assert!(sim.status(node).is_some());
     assert_eq!(sim.durable(node), Some(read));
     assert_eq!(sim.counts()["last records written again with an effect"], 1);
