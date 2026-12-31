@@ -1171,14 +1171,17 @@ mod tests {
     /// of the design of the ticket, calculated outside of this code.
     #[test]
     fn the_bytes_of_a_storage_error() {
-        let error = Event::StorageError {
-            node: NodeId(2),
-            start: 3,
-            entry: 4,
-            second: false,
-            operation: (7, Operation::Sync),
-        };
-        expect(error, 14, &[&n(2), &n(3), &n(4), &[1], &n(7), &[2]]);
+        // The first end of an entry is 1, the second one 2.
+        for (second, end) in [(false, 1), (true, 2)] {
+            let error = Event::StorageError {
+                node: NodeId(2),
+                start: 3,
+                entry: 4,
+                second,
+                operation: (7, Operation::Sync),
+            };
+            expect(error, 14, &[&n(2), &n(3), &n(4), &[end], &n(7), &[2]]);
+        }
     }
 
     /// The second end of a crash, and a storage error with a second end.
