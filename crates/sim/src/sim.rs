@@ -1153,6 +1153,10 @@ impl Sim {
             Ok(mut node) if failed.kind == Operation::Delete && a_deletion_was_reported(&node) => {
                 node.files_mut().process().take_failed();
                 self.tell(id, failed);
+                // The node goes on, so a later error of this start is written too.
+                if let Some(slot) = self.nodes.get_mut(&id) {
+                    slot.told = false;
+                }
                 self.downfalls.remove(&failed.tag);
                 Ok(Some(Ok(node)))
             }
@@ -2183,6 +2187,24 @@ mod tests {
             let up = sim.status(node).is_some();
             assert_eq!(up, kind == EndKind::StorageError, "{kind:?}");
             assert!(sim.downfalls.is_empty(), "the entry is over");
+            if up {
+                // A later error of the same start is in the trace too.
+                let from = sim.trace().events().len();
+                sim.downfalls
+                    .insert(ENTRY + 1, end(EndKind::StorageError, false));
+                let (running, _) = sim.up(node, None).unwrap();
+                let planned = Planned {
+                    tag: ENTRY + 1,
+                    part: 0,
+                };
+                running.files_mut().process().plan_error(1, planned);
+                sim.run_until(sim.now + 40 * TICK, |_| false).unwrap();
+                let told = sim.trace().events()[from..]
+                    .iter()
+                    .filter(|traced| matches!(traced.event, trace::Event::StorageError { .. }))
+                    .count();
+                assert_eq!(told, 1, "the second error of the start");
+            }
             sim.run_until(sim.now + 10 * TICK, |_| false).unwrap();
             sim.check_all().unwrap();
         }
