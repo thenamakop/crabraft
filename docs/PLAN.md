@@ -152,7 +152,7 @@ Known bugs are put into the code one at a time, and each must be caught by the d
 
 ### 5.3 Flaky-test hygiene
 
-nextest writes JUnit with retries off, so flakiness stays visible. flakeverdict, the companion project, analyzes these results in Phase 9.
+nextest writes JUnit with retries off, so flakiness stays visible. flakeverdict, the companion project, collects these results from every CI run on `master` and from a nightly run of the same commit. Phase 9 analyzes the history. nextest runs every test in a process of its own, so a race between two tests of one program doesn't show there.
 
 ## 6. Measurements
 

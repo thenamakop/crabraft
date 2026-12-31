@@ -5,6 +5,10 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
+  # The same commit once more every night. A test that passes and fails on one commit is
+  # flaky, and a push hardly ever runs a commit twice.
+  schedule:
+    - cron: "17 3 * * *"
 
 permissions:
   contents: read
@@ -17,8 +21,14 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    permissions:
+      contents: read
+      # flakeverdict asks when this job started.
+      actions: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       # With no arguments this installs the toolchain from rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -27,9 +37,18 @@ jobs:
           tool: cargo-nextest,cargo-deny
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo nextest run --workspace --locked --profile ci
+      - id: tests
+        run: cargo nextest run --workspace --locked --profile ci
         env:
           CRAB_HASHES: sweep
+      # Sends the results of the tests to the job `report`, also when some failed. It never
+      # fails the job.
+      - uses: thenamakop/flakeverdict@966ce0ac4f1bd2875057bba6932497fe14bad58b # v0.1.1
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        with:
+          mode: collect
+          reports: target/nextest/ci/junit.xml
+          environment: ${{ toJSON(matrix) }}
       - name: Overflow checks also in an optimized build
         run: cargo nextest run -p crabraft-sim --release --locked -E 'test(=a_run_that_overflows_panics)'
       - run: cargo test --workspace --doc --locked
@@ -88,3 +107,22 @@ jobs:
           path: hashes-windows
       - name: Compare the hash files of the two systems
         run: python3 .github/scripts/compare_hashes.py hashes-ubuntu hashes-windows 0 12000
+
+  # Adds the results of both systems to the history, which is kept in artifacts, and writes
+  # one summary: which tests are flaky, suspect or broken.
+  report:
+    needs: test
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: thenamakop/flakeverdict@966ce0ac4f1bd2875057bba6932497fe14bad58b # v0.1.1
+        with:
+          mode: report
