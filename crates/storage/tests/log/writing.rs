@@ -7,7 +7,8 @@ use crabraft_core::{Entry, HardState, LogIndex, Restored, Term};
 use crabraft_storage::disk::Disk;
 use crabraft_storage::format::{Content, MOST_ENTRY_BYTES, content, frame};
 use crabraft_storage::{
-    Cause, Files, Log, LogSettings, OpenError, Operation, Planned, Refusal, StorageFailed, recover,
+    Cause, Files, Log, LogSettings, OpenError, Operation, Planned, RealFiles, Refusal,
+    StorageFailed, recover,
 };
 use rand_chacha::ChaCha8Rng;
 use rand_chacha::rand_core::{Rng, SeedableRng};
@@ -606,4 +607,58 @@ fn a_segment_of_exactly_segment_bytes_is_full() {
     let mut log = open(base().disk(), settings(length, MOST_ENTRY_BYTES));
     assert_eq!(log.store(state(2, Some(3)), &[entry(3, 2)]), Ok(1));
     assert_eq!(segments(&log.into_files()), [1, 2].map(segment));
+}
+
+/// Everything that a log writes, on any files: entries over three starts, with a torn record
+/// before each later start. Says what the last start found, and the content of every file.
+fn a_life<F: Files>(mut files: F, settings: LogSettings) -> (Restored, Vec<(String, Vec<u8>)>) {
+    let mut next = 3;
+    let mut found;
+    loop {
+        let (mut log, restored) = Log::open(files, &identity(), settings)
+            .map_err(|(error, _)| error)
+            .unwrap();
+        found = restored;
+        if next == 12 {
+            files = log.into_files();
+            break;
+        }
+        let entries = [7, 8, 9].map(|byte| vec![byte; 40]).into_iter();
+        let entries = (next..).zip(entries);
+        let ready = Ready {
+            hard_state: state(2, Some(3)),
+            entries: entries.map(|(i, body)| command(i, 2, body)).collect(),
+        };
+        store_all(&mut log, &ready).unwrap();
+        next += 3;
+        files = log.into_files();
+        // A record that a killed process didn't finish.
+        let last = files.list().unwrap().pop().unwrap();
+        files.write(&last.name, last.len, &[0, 0, 0]).unwrap();
+        files.sync(&last.name).unwrap();
+    }
+    let names = files.list().unwrap().into_iter().map(|file| file.name);
+    // Windows doesn't let anybody read a file whose lock is held.
+    let names = names.filter(|name| name != crabraft_storage::LOCK);
+    let content = names.map(|name| (name.clone(), files.read(&name).unwrap()));
+    let content = content.collect();
+    (found, content)
+}
+
+/// Appending, splitting and rollover on real files, byte for byte as on the simulated disk.
+#[test]
+fn a_log_on_real_files_writes_what_the_simulated_disk_holds() {
+    let cases = [
+        ("one", large(), 1),
+        ("each", small(), 4),
+        ("split", settings(1, 100), 10),
+    ];
+    for (name, settings, segments) in cases {
+        let path = base().real(&format!("a_life_{name}"));
+        let simulated = a_life(base().disk(), settings);
+        let real = a_life(RealFiles::new(path), settings);
+        assert_eq!(real, simulated, "{name}");
+        assert_eq!(simulated.0.entries.len(), 11, "{name}");
+        assert_eq!(simulated.1.len(), segments, "{name}");
+    }
 }

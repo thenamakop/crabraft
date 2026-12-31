@@ -50,7 +50,7 @@ This section describes what is built today: the log, its recovery and the creati
 
 **Simulated.** Crashes, power failures and storage errors happen on a simulated disk. A killed process keeps what it wrote. A power failure can keep, lose or mix what wasn't synced, and a new file can show zeros where data was lost. Recovery is also designed for old blocks there, but the simulated disk doesn't produce them yet.
 
-Creating a node, recovery and the single file operations also run on real files in tests. Appending to the log and starting a new segment run only on the simulated disk. No test cuts the power, and no test kills a process while it writes. The test that kills the real program comes with that program, in Phase 7. Until then, what a killed process leaves behind is only simulated. The one test that kills a real process checks only that the lock on the folder is freed.
+Creating a node, recovery, appending to the log, starting a new segment and the single file operations also run on real files in tests. No test cuts the power, and no test kills a process while it writes. The test that kills the real program comes with that program, in Phase 7. Until then, what a killed process leaves behind is only simulated. The one test that kills a real process checks only that the lock on the folder is freed.
 
 **Assumed.** A sync that reports success has made the data durable, and on Linux a folder sync has done the same for file names. A power failure during a write doesn't damage other bytes, not even in the same sector. Network file systems aren't covered, and neither is ext4 with `data=journal`.
 
