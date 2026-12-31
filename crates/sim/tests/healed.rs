@@ -101,6 +101,7 @@ fn the_healed_period_begins_in_this_order() {
         power: false,
         k: 0,
         restart_after: 100 * TICK,
+        second: None,
     };
     let entries = vec![entry(0, 40, hold), entry(1, 40, crash), entry(2, 45, pause)];
     let mut run = sim(50, entries);
@@ -169,6 +170,7 @@ fn the_healed_period_drops_a_crash_that_still_waits() {
         // More operations than the leader has before the healed period.
         k: 100,
         restart_after: TICK,
+        second: None,
     };
     let mut run = sim(41, vec![entry(0, 40, crash)]);
     run.play().unwrap();
@@ -240,6 +242,7 @@ fn with_a_node_down() -> Sim {
         power: false,
         k: 0,
         restart_after: 10_000 * TICK,
+        second: None,
     };
     let mut sim = Sim::with_schedule(SEED, settings, vec![entry(0, 40, crash)]).unwrap();
     sim.seed_commands();

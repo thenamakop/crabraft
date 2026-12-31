@@ -171,6 +171,12 @@ impl Process {
     pub fn failed(&self) -> Option<Failed> {
         self.failed
     }
+
+    /// The first error, and forgets it, so that a later one is kept. For an error that the
+    /// node is allowed to go on after.
+    pub fn take_failed(&mut self) -> Option<Failed> {
+        self.failed.take()
+    }
 }
 
 #[cfg(test)]
@@ -264,6 +270,17 @@ mod tests {
         assert_eq!(process.operate(Operation::Sync), Turn::Fail(0));
         let failed = process.failed().unwrap();
         assert_eq!((failed.tag, failed.after.files), (5, true));
+    }
+
+    #[test]
+    fn an_error_that_was_taken_leaves_room_for_the_next() {
+        let mut process = Process::default();
+        process.plan_error(1, planned(5, false));
+        process.operate(Operation::Delete);
+        assert_eq!(process.take_failed().map(|failed| failed.tag), Some(5));
+        process.plan_error(1, planned(6, false));
+        process.operate(Operation::Sync);
+        assert_eq!(process.failed().map(|failed| failed.tag), Some(6));
     }
 
     #[test]

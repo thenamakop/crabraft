@@ -10,6 +10,7 @@ use crabraft_sim::settings::{Settings, TICK};
 fn kind(fault: &Fault) -> &'static str {
     match fault {
         Fault::Crash { .. } => "crash",
+        Fault::StorageError { .. } => "storage error",
         Fault::Pause { .. } => "pause",
         Fault::SlowDisk { .. } => "slow disk",
         Fault::TickRate { .. } => "tick rate",
@@ -40,12 +41,16 @@ fn in_range(entry: &Entry, settings: &Settings) {
             target: node,
             k,
             restart_after,
+            second,
             ..
         } => {
             target(*node);
             assert!(*k <= 30, "{entry:?}");
             ticks(*restart_after, 1, 50);
+            // Drawn entries have no second end yet.
+            assert!(second.is_none(), "{entry:?}");
         }
+        Fault::StorageError { .. } => panic!("not drawn yet: {entry:?}"),
         Fault::Pause {
             target: node,
             duration,

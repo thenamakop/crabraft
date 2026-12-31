@@ -76,7 +76,8 @@ fn node_of(event: &Event, sim: &Sim) -> Option<NodeId> {
         | Event::Answer { node, .. }
         | Event::Advance { node, .. }
         | Event::Ended { node, .. }
-        | Event::Crash { node, .. } => Some(*node),
+        | Event::Crash { node, .. }
+        | Event::StorageError { node, .. } => Some(*node),
         Event::Send { message, .. } => Some(message.from),
         Event::Arrive { number, .. } => {
             let sent = sim.sent().get(usize::try_from(*number).ok()?)?;

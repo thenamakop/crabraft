@@ -29,6 +29,24 @@ pub enum Shape {
     OneWay,
 }
 
+/// How a process is ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndKind {
+    /// The process is killed. Nothing on the disk changes.
+    Killed,
+    PowerFailure,
+    /// A file operation fails, and the node has to end by itself.
+    StorageError,
+}
+
+/// A second end, during the recovery that follows the first one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Second {
+    pub kind: EndKind,
+    /// The operation of the recovery at which it comes, from 1.
+    pub k: u64,
+}
+
 /// What an entry does. Every duration is in units of virtual time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -39,6 +57,14 @@ pub enum Fault {
         /// The operation of the node at which the process ends. 0 is at once.
         k: u64,
         restart_after: u64,
+        second: Option<Second>,
+    },
+    StorageError {
+        target: Target,
+        /// The first file operation from this one on fails, `k` at least 1.
+        k: u64,
+        restart_after: u64,
+        second: Option<Second>,
     },
     Pause {
         target: Target,
@@ -83,11 +109,11 @@ pub enum Fault {
 }
 
 impl Fault {
-    /// How long it is active. A crash isn't: it ends a process once.
+    /// How long it is active. A crash or an error isn't: it ends a process once.
     #[must_use]
     pub fn duration(&self) -> Option<u64> {
         match self {
-            Self::Crash { .. } => None,
+            Self::Crash { .. } | Self::StorageError { .. } => None,
             Self::Pause { duration, .. }
             | Self::SlowDisk { duration, .. }
             | Self::TickRate { duration, .. }
@@ -224,6 +250,7 @@ impl<F: FnMut(u64) -> u64> Draw<F> {
                     power,
                     k: if at_once { 0 } else { k },
                     restart_after,
+                    second: None,
                 }
             }
             Kind::Pause => Fault::Pause {
@@ -317,12 +344,20 @@ fn possible(fault: &Fault, nodes: u64) -> bool {
         Target::Node(one) => node(one),
     };
     let link = |from: &NodeId, to: &NodeId| node(from) && node(to) && (from != to || nodes == 1);
+    let later = |second: &Option<Second>| second.is_none_or(|second| second.k > 0);
     match fault {
         Fault::Crash {
             target: one,
             restart_after,
+            second,
             ..
-        } => target(one) && *restart_after > 0,
+        } => target(one) && *restart_after > 0 && later(second),
+        Fault::StorageError {
+            target: one,
+            k,
+            restart_after,
+            second,
+        } => target(one) && *k > 0 && *restart_after > 0 && later(second),
         Fault::Pause {
             target: one,
             duration,

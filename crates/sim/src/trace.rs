@@ -12,7 +12,7 @@ use crabraft_node::{Answer, Fed, Input, RequestId};
 use crabraft_storage::{Body as RecordBody, Operation, Record};
 use twox_hash::XxHash64;
 
-use crate::schedule::{Entry as Scheduled, Fault, Shape, Target};
+use crate::schedule::{EndKind, Entry as Scheduled, Fault, Second, Shape, Target};
 use crate::settings::Settings;
 
 /// The version of the trace format.
@@ -146,6 +146,16 @@ pub enum Event {
         operation: Option<(u64, Operation)>,
         /// A power failure, and not only a killed process.
         power: bool,
+        /// The second end of its entry, during the recovery.
+        second: bool,
+    },
+    /// A file operation has returned an error that an entry asked for.
+    StorageError {
+        node: NodeId,
+        start: u64,
+        entry: u64,
+        second: bool,
+        operation: (u64, Operation),
     },
 }
 
@@ -353,7 +363,39 @@ fn put_target(out: &mut Vec<u8>, target: Target) {
     );
 }
 
-/// The kinds are numbered in the order of Sim 6.2: 2 is a storage error and 9 an operation.
+fn put_nodes(out: &mut Vec<u8>, nodes: &[NodeId]) {
+    put_len(out, nodes.len());
+    for node in nodes {
+        put_u64(out, node.0);
+    }
+}
+
+fn shape_number(shape: Shape) -> u8 {
+    match shape {
+        Shape::Halves => 1,
+        Shape::Alone => 2,
+        Shape::Majority => 3,
+        Shape::Bridge => 4,
+        Shape::OneWay => 5,
+    }
+}
+
+/// Whether there is a second end, and then its kind and operation.
+fn put_second(out: &mut Vec<u8>, second: Option<Second>) {
+    put_u8(out, second.is_some());
+    let Some(second) = second else {
+        return;
+    };
+    let kind: u8 = match second.kind {
+        EndKind::Killed => 1,
+        EndKind::PowerFailure => 2,
+        EndKind::StorageError => 3,
+    };
+    put_u8(out, kind);
+    put_u64(out, second.k);
+}
+
+/// The kinds are numbered in the order of Sim 6.2: 9 is an operation.
 fn put_fault(out: &mut Vec<u8>, fault: &Fault) {
     match fault {
         Fault::Crash {
@@ -361,12 +403,29 @@ fn put_fault(out: &mut Vec<u8>, fault: &Fault) {
             power,
             k,
             restart_after,
+            second,
         } => {
             put_u8(out, 1);
             put_target(out, *target);
             put_u8(out, *power);
             put_u64(out, *k);
             put_u64(out, *restart_after);
+            // A crash without one writes nothing, so that the hashes of before stay.
+            if second.is_some() {
+                put_second(out, *second);
+            }
+        }
+        Fault::StorageError {
+            target,
+            k,
+            restart_after,
+            second,
+        } => {
+            put_u8(out, 2);
+            put_target(out, *target);
+            put_u64(out, *k);
+            put_u64(out, *restart_after);
+            put_second(out, *second);
         }
         Fault::Pause { target, duration } => {
             put_u8(out, 3);
@@ -401,19 +460,9 @@ fn put_fault(out: &mut Vec<u8>, fault: &Fault) {
             duration,
         } => {
             put_u8(out, 6);
-            let shape: u8 = match shape {
-                Shape::Halves => 1,
-                Shape::Alone => 2,
-                Shape::Majority => 3,
-                Shape::Bridge => 4,
-                Shape::OneWay => 5,
-            };
-            put_u8(out, shape);
+            put_u8(out, shape_number(*shape));
             put_u8(out, *flag);
-            put_len(out, order.len());
-            for node in order {
-                put_u64(out, node.0);
-            }
+            put_nodes(out, order);
             put_target(out, *target);
             put_u64(out, *duration);
         }
@@ -541,38 +590,29 @@ fn put_arrival(out: &mut Vec<u8>, number: u64, copy: bool, queued: bool) {
     put_u8(out, !queued);
 }
 
-/// What follows the node of a crash. It is always the first end until a recovery can fail
-/// too. The files that are left are not written yet.
-fn put_crash(
-    out: &mut Vec<u8>,
-    start: u64,
-    entry: u64,
-    operation: Option<(u64, Operation)>,
-    power: bool,
-) {
+fn operation_kind(kind: Operation) -> u8 {
+    match kind {
+        Operation::Write => 1,
+        Operation::Sync => 2,
+        Operation::Message => 3,
+        Operation::Answer => 4,
+        Operation::Create => 5,
+        Operation::SetLen => 6,
+        Operation::SyncFolder => 7,
+        Operation::SyncParent => 8,
+        Operation::Delete => 9,
+        Operation::MakeFolder => 10,
+    }
+}
+
+/// The start, the entry, which of its ends, and the number and kind of the operation. A
+/// crash and a storage error both begin like this.
+fn put_end(out: &mut Vec<u8>, start: u64, entry: u64, second: bool, operation: (u64, u8)) {
     put_u64(out, start);
     put_u64(out, entry);
-    put_u8(out, 1);
-    // 0 is between two steps.
-    let (number, kind) = operation.map_or((0, 0), |(number, kind)| {
-        let kind: u8 = match kind {
-            Operation::Write => 1,
-            Operation::Sync => 2,
-            Operation::Message => 3,
-            Operation::Answer => 4,
-            Operation::Create => 5,
-            Operation::SetLen => 6,
-            Operation::SyncFolder => 7,
-            Operation::SyncParent => 8,
-            Operation::Delete => 9,
-            Operation::MakeFolder => 10,
-        };
-        (number, kind)
-    });
-    put_u64(out, number);
-    put_u8(out, kind);
-    put_u8(out, power);
-    put_len(out, 0);
+    put_u8(out, if second { 2_u8 } else { 1 });
+    put_u64(out, operation.0);
+    put_u8(out, operation.1);
 }
 
 fn put_fate(out: &mut Vec<u8>, way: Way, arrival: Option<u64>, copy_arrival: Option<u64>) {
@@ -604,6 +644,7 @@ fn kind_of(event: &Event) -> u8 {
         Event::EntryEnds { .. } => 4,
         Event::FirstEffect { .. } => 18,
         Event::Crash { .. } => 13,
+        Event::StorageError { .. } => 14,
         Event::Part { .. } => 2,
     }
 }
@@ -733,9 +774,25 @@ pub fn encode(traced: &Traced, out: &mut Vec<u8>) {
             entry,
             operation,
             power,
+            second,
         } => {
             put_u64(out, node.0);
-            put_crash(out, *start, *entry, *operation, *power);
+            // 0 is between two steps. The files that are left are not written yet.
+            let operation = operation.map_or((0, 0), |(n, kind)| (n, operation_kind(kind)));
+            put_end(out, *start, *entry, *second, operation);
+            put_u8(out, *power);
+            put_len(out, 0);
+        }
+        Event::StorageError {
+            node,
+            start,
+            entry,
+            second,
+            operation: (number, kind),
+        } => {
+            put_u64(out, node.0);
+            let operation = (*number, operation_kind(*kind));
+            put_end(out, *start, *entry, *second, operation);
         }
     }
 }
@@ -958,6 +1015,7 @@ mod tests {
                 power: true,
                 k: 3,
                 restart_after: 4000,
+                second: None,
             },
             Fault::Pause {
                 target: node,
@@ -1086,6 +1144,7 @@ mod tests {
             entry: 6,
             operation,
             power,
+            second: false,
         };
         let head = [&n(2)[..], &n(3), &n(6), &[1]].concat();
         let kinds = [
@@ -1106,6 +1165,55 @@ mod tests {
         }
         let fields = [&head[..], &n(0), &[0], &[0], &len(0)];
         expect(crash(None, false), 13, &fields);
+    }
+
+    /// Node 2, start 3, entry 4, first end, operation 7, a sync. The expected bytes are those
+    /// of the design of the ticket, calculated outside of this code.
+    #[test]
+    fn the_bytes_of_a_storage_error() {
+        let error = Event::StorageError {
+            node: NodeId(2),
+            start: 3,
+            entry: 4,
+            second: false,
+            operation: (7, Operation::Sync),
+        };
+        expect(error, 14, &[&n(2), &n(3), &n(4), &[1], &n(7), &[2]]);
+    }
+
+    /// The second end of a crash, and a storage error with a second end.
+    #[test]
+    fn the_bytes_of_the_second_ends_in_the_schedule() {
+        let crash = Fault::Crash {
+            target: Target::Leader,
+            power: false,
+            k: 0,
+            restart_after: 9,
+            second: Some(Second {
+                kind: EndKind::PowerFailure,
+                k: 2,
+            }),
+        };
+        let mut out = Vec::new();
+        put_fault(&mut out, &crash);
+        let fields = [&[1, 0, 0][..], &n(0), &n(9), &[1, 2], &n(2)].concat();
+        assert_eq!(out, fields);
+        for (second, end) in [
+            (None, vec![0]),
+            (Some(EndKind::Killed), [&[1, 1][..], &n(5)].concat()),
+            (Some(EndKind::StorageError), [&[1, 3][..], &n(5)].concat()),
+        ] {
+            let error = Fault::StorageError {
+                target: Target::Node(NodeId(2)),
+                k: 4,
+                restart_after: 9,
+                second: second.map(|kind| Second { kind, k: 5 }),
+            };
+            let mut out = Vec::new();
+            put_fault(&mut out, &error);
+            let head = [&[2, 1][..], &n(2), &n(4), &n(9)].concat();
+            assert_eq!(out, [head, end].concat());
+        }
     }
 
     #[test]

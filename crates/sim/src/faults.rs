@@ -93,7 +93,7 @@ pub fn resolve(fault: &Fault, leader: Option<NodeId>) -> (Option<NodeId>, Option
         Target::Node(node) => Some(node),
     };
     match fault {
-        Fault::Crash { target, .. } => (chosen(*target), None),
+        Fault::Crash { target, .. } | Fault::StorageError { target, .. } => (chosen(*target), None),
         Fault::Pause { target, .. } => {
             let node = chosen(*target);
             (node, node.map(Active::Pause))

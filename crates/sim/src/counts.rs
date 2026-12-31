@@ -6,6 +6,7 @@ use crabraft_core::{NodeId, Role};
 
 use crate::schedule::{Entry, Fault, Shape};
 use crate::trace::{Event, StartResult, Summary, Trace, Way};
+use crabraft_storage::Operation;
 
 /// By name. A run lists every name, also with 0.
 pub type Counts = BTreeMap<&'static str, u64>;
@@ -42,6 +43,30 @@ pub const PROMISED: &[&str] = &[
     "messages held",
 ];
 
+/// Counted and printed. A sweep fails for none of them yet.
+pub const REPORTED: &[&str] = &[
+    "storage error",
+    "storage error at a sync of a file",
+    "storage error at a sync of a folder",
+    "storage error at a write or a new length",
+    "storage error at a creation",
+    "storage error at a deletion",
+    "second end: killed",
+    "second end: power failure",
+    "second end: storage error",
+    "rollovers",
+    "split Readys",
+    "power failures that lost bytes",
+    "power failures that kept a later piece and lost an earlier one",
+    "power failures that removed a file",
+    "power failures that showed zeros",
+    "torn records",
+    "tails cut",
+    "leftover segments removed",
+    "last records written again with an effect",
+    "crashes between two parts that raise the term",
+];
+
 const RUNS: [&str; 3] = [
     "runs with the switch on",
     "runs with the switch off",
@@ -70,12 +95,14 @@ fn mode_of(switch: &[bool]) -> usize {
 /// where its entry begins. The counts of the record are 0 here: `Sim::counts` has them.
 #[must_use]
 pub fn counts(trace: &Trace) -> Counts {
-    let names = PROMISED.iter().chain(&ELECTIONS);
+    let names = PROMISED.iter().chain(REPORTED).chain(&ELECTIONS);
     let mut counts: Counts = names.map(|&name| (name, 0)).collect();
     let mut mode = None;
     let mut raft = Raft::default();
     let mut schedule: &[Entry] = &[];
+    let mut disk = Disk::default();
     for traced in trace.events() {
+        disk.see(&traced.event, &mut counts);
         match &traced.event {
             Event::Begin {
                 schedule: all,
@@ -130,6 +157,79 @@ pub fn counts(trace: &Trace) -> Counts {
     counts
 }
 
+/// What the events of the disk have shown so far.
+#[derive(Default)]
+struct Disk {
+    /// The segment of each node's last record.
+    segments: BTreeMap<NodeId, u64>,
+    /// The nodes whose last event was a record, so that another one is a part of its `Ready`.
+    storing: BTreeSet<NodeId>,
+}
+
+impl Disk {
+    fn see(&mut self, event: &Event, counts: &mut Counts) {
+        let mut add = |name| *counts.entry(name).or_default() += 1;
+        match event {
+            Event::Store { node, segment, .. } => {
+                let before = self.segments.insert(*node, *segment);
+                if before.is_some_and(|before| before < *segment) {
+                    add("rollovers");
+                }
+                if !self.storing.insert(*node) {
+                    add("split Readys");
+                }
+            }
+            // Between two records of one `Ready` there is none of these.
+            Event::Start { node, .. }
+            | Event::Apply { node, .. }
+            | Event::Answer { node, .. }
+            | Event::Advance { node, .. }
+            | Event::Ended { node, .. } => {
+                self.storing.remove(node);
+            }
+            Event::Send { message, .. } => {
+                self.storing.remove(&message.from);
+            }
+            Event::Crash {
+                node,
+                power,
+                second,
+                ..
+            } => {
+                self.storing.remove(node);
+                if *second {
+                    add(if *power {
+                        "second end: power failure"
+                    } else {
+                        "second end: killed"
+                    });
+                }
+            }
+            Event::StorageError {
+                second, operation, ..
+            } => {
+                add(match operation.1 {
+                    Operation::Sync => "storage error at a sync of a file",
+                    Operation::SyncFolder | Operation::SyncParent => {
+                        "storage error at a sync of a folder"
+                    }
+                    Operation::Write | Operation::SetLen => {
+                        "storage error at a write or a new length"
+                    }
+                    Operation::Create | Operation::MakeFolder => "storage error at a creation",
+                    Operation::Delete => "storage error at a deletion",
+                    // No error is injected into a message or an answer.
+                    Operation::Message | Operation::Answer => return,
+                });
+                if *second {
+                    add("second end: storage error");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// What the summaries of a run have shown so far.
 #[derive(Default)]
 struct Raft {
@@ -164,6 +264,7 @@ fn names_of(fault: &Fault) -> Vec<&'static str> {
     let name = match fault {
         Fault::Crash { power: true, .. } => return vec!["crash", "power failure"],
         Fault::Crash { power: false, .. } => return vec!["crash", "killed"],
+        Fault::StorageError { .. } => "storage error",
         Fault::Pause { .. } => "pause",
         Fault::SlowDisk { .. } => "slow disk",
         Fault::TickRate { .. } => "tick rate",

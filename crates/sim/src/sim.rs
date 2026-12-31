@@ -8,9 +8,14 @@ use crabraft_core::{
     Config, ENTRY_OVERHEAD, MAX_COMMAND_BYTES, Message, NodeId, Payload, Reason, Restored, Role,
     Status, Term,
 };
-use crabraft_node::{Answer, Ended, Exit, Fed, Input, Node, RequestId, Step};
+use crabraft_node::{
+    Answer, Ended, Exit, Fed, Input, Node, RequestId, StartError, StartFailed, Step,
+};
 use crabraft_storage::disk::{Disk, holding};
-use crabraft_storage::{Crashed, Identity, Operation, Planned, Record as Stored};
+use crabraft_storage::{
+    After, Body as Written, Cause, Crashed, Failed, Identity, OpenError, Operation, Planned,
+    Process, Record as Stored,
+};
 
 use crate::Outcome;
 use crate::checks::{Checked, Checker, Property, Row, Violation};
@@ -19,18 +24,19 @@ use crate::faults::{self, Faults, Link};
 use crate::network::{Fate, Internal, Network};
 use crate::record::Record;
 use crate::rng::{below, core_seed, entry_stream};
-use crate::schedule::{self, Entry, Fault, Invalid};
+use crate::schedule::{self, EndKind, Entry, Fault, Invalid, Second};
 use crate::settings::{Refused, Settings, TICK};
 use crate::trace::{self, Part, StartResult, Summary, Trace, Way};
 use crate::view::{Shared, View};
 use crate::watched::{Durable, WatchedDisk};
 
 type SimNode = Node<WatchedDisk>;
+type Started = Result<SimNode, StartFailed<WatchedDisk>>;
 
 /// The runs stay as they were on a list of records, so that their hashes show that the real
 /// log does the same. This goes when the runs use segments and storage errors.
 mod as_before {
-    use crabraft_storage::disk::Disk;
+    use crate::watched::WatchedDisk;
     use crabraft_storage::format::MOST_ENTRY_BYTES;
     use crabraft_storage::{Crashed, LogSettings, Operation};
 
@@ -55,7 +61,7 @@ mod as_before {
     }
 
     /// Everything that isn't synced is kept, or all of it is lost.
-    pub(super) fn power_failure(disk: &mut Disk, keep_unsynced: bool) {
+    pub(super) fn power_failure(disk: &mut WatchedDisk, keep_unsynced: bool) {
         disk.power_failure(&mut |n| if keep_unsynced { n - 1 } else { 0 });
     }
 }
@@ -97,6 +103,13 @@ pub enum Failure {
     Ended { node: u64, reason: Ended },
     #[error("node {node} did not start: {error}")]
     Start { node: u64, error: String },
+    /// A node used the disk, sent or answered after an injected error, or didn't end.
+    #[error("node {node} went on after the error at operation {operation}, {after:?}")]
+    WentOn {
+        node: u64,
+        operation: u64,
+        after: After,
+    },
     #[error("panic: {0}")]
     Panic(String),
     /// A check found a broken property.
@@ -143,23 +156,70 @@ enum Event {
     EntryBegins(usize),
     /// The entry with this number ends.
     EntryEnds(u64),
-    /// The node that a crash of the schedule has ended starts again.
+    /// The node that an entry of the schedule has ended starts again.
     Restart {
         node: NodeId,
         entry: u64,
+        /// The operation of the recovery at which the second end of the entry comes, and
+        /// what happens at it.
+        second: Option<(u64, Downfall)>,
     },
     /// A run gives one command to the node that leads.
     Command,
 }
 
-/// What a crash does when it comes.
-#[derive(Debug)]
+/// What an end of a process does when it comes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Downfall {
-    power: bool,
+    kind: EndKind,
+    /// The operation at a crash, or a write that fails, is done.
+    done: bool,
     /// After a power failure: an unsynced record has reached the disk.
     keep_unsynced: bool,
     /// The units up to the restart. `None` for a script, which starts its nodes itself.
     restart_after: Option<u64>,
+    /// The second end that waits for the next recovery, with what chance decides for it.
+    second: Option<(Second, bool, bool)>,
+    /// This is the second end of its entry.
+    is_second: bool,
+}
+
+impl Downfall {
+    /// The second end, as what happens at it, and the operation of the recovery.
+    fn second_end(self) -> Option<(u64, Self)> {
+        self.second.map(|(second, done, keep_unsynced)| {
+            let end = Self {
+                kind: second.kind,
+                done,
+                keep_unsynced,
+                second: None,
+                is_second: true,
+                ..self
+            };
+            (second.k, end)
+        })
+    }
+}
+
+/// Tells the process at which operation it ends.
+fn plan(process: &mut Process, k: u64, tag: u64, downfall: Downfall) {
+    let part = as_before::part(downfall.done);
+    let planned = Planned { tag, part };
+    match downfall.kind {
+        EndKind::StorageError => process.plan_error(k, planned),
+        EndKind::Killed | EndKind::PowerFailure => process.plan(k, planned),
+    }
+}
+
+/// Whether a node went on after an injected error (Sim 8.5). Only its own end for it is
+/// right, seen by the step that says so, and with nothing done behind the error.
+fn went_on(node: NodeId, failed: &Failed, step: Option<&Step>) -> Option<Failure> {
+    let ended = matches!(step, Some(Step::Ended(Ended::Storage(_))));
+    (!ended || failed.after != After::default()).then_some(Failure::WentOn {
+        node: node.0,
+        operation: failed.operation,
+        after: failed.after,
+    })
 }
 
 /// A message, or a copy of one, that a hold keeps back.
@@ -186,6 +246,11 @@ struct Slot {
     start: u64,
     /// What waits in the node's queue, so that the trace can say what was fed.
     inbox: VecDeque<Input>,
+    /// The storage error of this start is in the trace.
+    told: bool,
+    /// `Some` while the `Ready` in work raises the term, and `true` if it has parts left to
+    /// store.
+    raising: Option<bool>,
 }
 
 /// Keeps what leaves a node during one step.
@@ -239,8 +304,12 @@ pub struct Sim {
     held: Vec<Held>,
     /// By the number of the entry, or of the crash of a script.
     downfalls: BTreeMap<u64, Downfall>,
-    /// The number of the crash that ended each node last.
-    ended_by: BTreeMap<NodeId, u64>,
+    /// The number of the entry or crash that ended each node last, and whether it was its
+    /// second end.
+    ended_by: BTreeMap<NodeId, (u64, bool)>,
+    /// A node that went on after an error and ended for another reason. It fails the run
+    /// behind the checks of the event.
+    verdict: Option<Failure>,
     /// The crashes and the requests of a script so far.
     script_crashes: u64,
     script_requests: u64,
@@ -323,6 +392,7 @@ impl Sim {
             held: Vec::new(),
             downfalls: BTreeMap::new(),
             ended_by: BTreeMap::new(),
+            verdict: None,
             script_crashes: 0,
             script_requests: 0,
             commands: 0,
@@ -349,9 +419,11 @@ impl Sim {
                 busy: false,
                 start: 0,
                 inbox: VecDeque::new(),
+                told: false,
+                raising: None,
             };
             sim.nodes.insert(id, slot);
-            sim.start_node(id, core_seeds(id), (first_tick, None))?;
+            sim.start_node(id, core_seeds(id), (first_tick, None), None)?;
         }
         sim.write(trace::Event::Part { part: Part::Faulty });
         for place in 0..sim.schedule.len() {
@@ -466,9 +538,7 @@ impl Sim {
     /// # Errors
     /// The node is not down, does not start, or a check fails.
     pub fn start_again(&mut self, node: NodeId) -> Result<Vec<Property>, Failure> {
-        let ended_by = self.ended_by.get(&node).copied().unwrap_or_default();
-        let core_seed = entry_stream(self.seed, ended_by).0;
-        let ran = self.start_node(node, core_seed, self.period(node))?;
+        let ran = self.start_node(node, self.seed_after(node), self.period(node), None)?;
         self.work(node)?;
         Ok(ran)
     }
@@ -500,6 +570,11 @@ impl Sim {
     pub fn counts(&self) -> Counts {
         let mut counts = counts::counts(&self.trace);
         counts.extend(self.checker.counts());
+        for disk in self.nodes.keys().filter_map(|&id| self.watched(id)) {
+            for (name, count) in disk.tally().counts() {
+                *counts.entry(name).or_default() += count;
+            }
+        }
         counts
     }
 
@@ -722,7 +797,12 @@ impl Sim {
     pub fn crash(&mut self, node: NodeId, power: bool, k: u64) {
         let number = self.script_crashes;
         self.script_crashes += 1;
-        self.plan_crash(node, number, k, power, None);
+        let kind = if power {
+            EndKind::PowerFailure
+        } else {
+            EndKind::Killed
+        };
+        self.plan_fault(node, number, k, kind, None, None);
     }
 
     /// Gives a node a command of a client, as a script does, and lets it work. A node that
@@ -800,21 +880,27 @@ impl Sim {
         queued.is_some()
     }
 
-    fn plan_crash(
+    fn plan_fault(
         &mut self,
         id: NodeId,
         number: u64,
         k: u64,
-        power: bool,
+        kind: EndKind,
         restart_after: Option<u64>,
+        second: Option<Second>,
     ) {
         let (_, _, mut details) = entry_stream(self.seed, number);
-        let done = below(&mut details, 2) == 1;
-        let keep_unsynced = below(&mut details, 2) == 1;
+        let mut coin = || below(&mut details, 2) == 1;
+        let (done, keep_unsynced) = (coin(), coin());
+        // The draws of a second end come behind those of the first.
+        let second = second.map(|second| (second, coin(), coin()));
         let downfall = Downfall {
-            power,
+            kind,
+            done,
             keep_unsynced,
             restart_after,
+            second,
+            is_second: false,
         };
         self.downfalls.insert(number, downfall);
         let Some((node, _)) = self.up(id, None) else {
@@ -823,75 +909,132 @@ impl Sim {
         if k == 0 {
             self.end_process(id, number, None);
         } else {
-            let part = as_before::part(done);
-            let planned = Planned { tag: number, part };
-            node.files_mut().process().plan(k, planned);
+            plan(node.files_mut().process(), k, number, downfall);
         }
     }
 
-    /// The process of a node that is up ends, because of the crash `number`.
+    /// The process of a node that is up ends, because of the entry or crash `number`.
     fn end_process(&mut self, id: NodeId, number: u64, operation: Option<(u64, Operation)>) {
-        let Some(downfall) = self.downfalls.remove(&number) else {
+        if !self.downfalls.contains_key(&number) {
+            return;
+        }
+        let running = self.nodes.get_mut(&id).and_then(|slot| slot.node.take());
+        let Some(mut running) = running else {
             return;
         };
+        // An end for another reason than an error: a node that had one has gone on.
+        let failed = self.of_an_entry(running.files_mut().process().failed());
+        let failed = failed.filter(|failed| failed.tag != number);
+        if let Some(verdict) = failed.and_then(|failed| went_on(id, &failed, None)) {
+            self.verdict.get_or_insert(verdict);
+        }
+        let writing = running.files().writing();
+        let writing = writing.filter(|writing| !writing.synced);
+        self.checker
+            .ended(id, writing.map(|writing| &writing.record));
+        self.end_disk(id, number, operation, running.into_files());
+    }
+
+    /// What becomes of the disk of a process that ends, and when its node starts again.
+    fn end_disk(
+        &mut self,
+        id: NodeId,
+        number: u64,
+        operation: Option<(u64, Operation)>,
+        mut disk: WatchedDisk,
+    ) {
         let Some(slot) = self.nodes.get_mut(&id) else {
             return;
         };
-        let start = slot.start;
-        if let Some(running) = slot.node.take() {
-            let writing = running.files().writing();
-            let writing = writing.filter(|writing| !writing.synced);
-            self.checker
-                .ended(id, writing.map(|writing| &writing.record));
-            let mut disk = running.into_files();
-            if downfall.power {
-                as_before::power_failure(disk.disk_mut(), downfall.keep_unsynced);
-            } else {
-                disk.disk_mut().kill();
-            }
-            disk.ended();
+        let Some(downfall) = self.downfalls.remove(&number) else {
             slot.disk = Some(disk);
+            return;
+        };
+        match downfall.kind {
+            EndKind::PowerFailure => as_before::power_failure(&mut disk, downfall.keep_unsynced),
+            EndKind::Killed | EndKind::StorageError => disk.disk_mut().kill(),
         }
+        disk.ended();
+        let crashed = downfall.kind != EndKind::StorageError;
+        if crashed && slot.raising == Some(true) {
+            disk.ended_between_parts();
+        }
+        slot.disk = Some(disk);
         slot.busy = false;
+        slot.raising = None;
         slot.inbox.clear();
-        self.write(trace::Event::Crash {
-            node: id,
-            start,
-            entry: number,
-            operation,
-            power: downfall.power,
-        });
-        self.ended_by.insert(id, number);
+        let start = slot.start;
+        if crashed {
+            self.write(trace::Event::Crash {
+                node: id,
+                start,
+                entry: number,
+                operation,
+                power: downfall.kind == EndKind::PowerFailure,
+                second: downfall.is_second,
+            });
+        }
+        self.ended_by.insert(id, (number, downfall.is_second));
         if let Some(after) = downfall.restart_after {
             self.mark(number);
             let restart = Event::Restart {
                 node: id,
                 entry: number,
+                second: downfall.second_end(),
             };
             self.push(self.now + after, restart);
         }
     }
 
+    /// The error of this process, if an entry of the schedule asked for it.
+    fn of_an_entry(&self, failed: Option<Failed>) -> Option<Failed> {
+        failed.filter(|failed| {
+            let downfall = self.downfalls.get(&failed.tag);
+            downfall.is_some_and(|downfall| downfall.kind == EndKind::StorageError)
+        })
+    }
+
+    /// Writes the storage error of this start, once.
+    fn tell(&mut self, id: NodeId, failed: Failed) {
+        let Some(slot) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        if std::mem::replace(&mut slot.told, true) {
+            return;
+        }
+        let start = slot.start;
+        let downfall = self.downfalls.get(&failed.tag);
+        let second = downfall.is_some_and(|downfall| downfall.is_second);
+        self.write(trace::Event::StorageError {
+            node: id,
+            start,
+            entry: failed.tag,
+            second,
+            operation: (failed.operation, failed.kind),
+        });
+        self.mark(failed.tag);
+    }
+
+    /// The seed of the core at the next start: that of the end that ended the node last.
+    fn seed_after(&self, node: NodeId) -> u64 {
+        let (ended_by, second) = self.ended_by.get(&node).copied().unwrap_or_default();
+        let (first, after_the_second, _) = entry_stream(self.seed, ended_by);
+        if second { after_the_second } else { first }
+    }
+
     /// Starts the node whose disk lies in its slot. Its first tick comes `delay` units later,
-    /// scheduled with the period of the entry `rate`.
+    /// scheduled with the period of the entry `rate`. `second` is the second end of an entry:
+    /// its number, the operation of the recovery, and what happens at it. If the recovery
+    /// ends the node, it stays down and no check of a start runs.
     fn start_node(
         &mut self,
         id: NodeId,
         core_seed: u64,
         (delay, rate): (u64, Option<u64>),
+        second: Option<(u64, u64, Downfall)>,
     ) -> Result<Vec<Property>, Failure> {
         let refused = |error: String| Failure::Start { node: id.0, error };
-        let nodes = (1..).map(NodeId).zip(&self.settings.switch);
-        let switch = nodes.into_iter().any(|(node, &on)| on && node == id);
-        let config = Config {
-            id,
-            members: (1..=self.settings.nodes).map(NodeId).collect(),
-            election_ticks: self.settings.election_ticks,
-            heartbeat_ticks: self.settings.heartbeat_ticks,
-            stability_checks: switch,
-            max_batch_bytes: MAX_COMMAND_BYTES + ENTRY_OVERHEAD,
-            max_batch_entries: self.settings.max_batch_entries,
-        };
+        let config = self.config(id);
         let identity = self.identity(id);
         let slot = self
             .nodes
@@ -904,17 +1047,46 @@ impl Sim {
         disk.begin_start();
         // Before the attempt: a start that fails has a number too.
         slot.start += 1;
+        slot.told = false;
+        slot.raising = None;
         let start = slot.start;
+        if let Some((entry, k, downfall)) = second {
+            self.downfalls.insert(entry, downfall);
+            plan(disk.process(), k, entry, downfall);
+        }
         let settings = as_before::log_settings();
-        let mut node = match Node::start(disk, &identity, settings, config, core_seed) {
+        let mut outcome = Node::start(disk, &identity, settings, config, core_seed);
+        let disk = match &mut outcome {
+            Ok(node) => node.files_mut(),
+            Err(failed) => &mut failed.files,
+        };
+        disk.end_start();
+        let mut synced = disk.take_synced();
+        let Some(outcome) = self.disturbed_start(id, start, outcome, &synced)? else {
+            return Ok(Vec::new());
+        };
+        let mut node = match outcome {
             Ok(node) => node,
-            Err(failed) => {
-                slot.disk = Some(failed.files);
-                return Err(refused(failed.error.to_string()));
+            Err(stopped) => {
+                if let StartError::Open(OpenError::Refused(refusal)) = &stopped.error {
+                    let result = StartResult::Refused(number_of(refusal.reason.code()));
+                    self.write(trace::Event::Start {
+                        node: id,
+                        start,
+                        result,
+                    });
+                }
+                if let Some(slot) = self.nodes.get_mut(&id) {
+                    slot.disk = Some(stopped.files);
+                }
+                self.judge_start(id, start, &synced)?;
+                return Err(refused(stopped.error.to_string()));
             }
         };
-        node.files_mut().end_start();
-        let mut synced = node.files_mut().take_synced();
+        // A second end that the recovery had too few operations for is dropped.
+        for entry in node.files_mut().process().drop_plans() {
+            self.downfalls.remove(&entry);
+        }
         synced.push(node.files().durable());
         let result = StartResult::Started(summary(&node));
         let event = self.trace.events().len() as u64;
@@ -939,6 +1111,84 @@ impl Sim {
         };
         self.push(self.now + delay, tick);
         Ok(ran)
+    }
+
+    fn config(&self, id: NodeId) -> Config {
+        let nodes = (1..).map(NodeId).zip(&self.settings.switch);
+        let switch = nodes.into_iter().any(|(node, &on)| on && node == id);
+        Config {
+            id,
+            members: (1..=self.settings.nodes).map(NodeId).collect(),
+            election_ticks: self.settings.election_ticks,
+            heartbeat_ticks: self.settings.heartbeat_ticks,
+            stability_checks: switch,
+            max_batch_bytes: MAX_COMMAND_BYTES + ENTRY_OVERHEAD,
+            max_batch_entries: self.settings.max_batch_entries,
+        }
+    }
+
+    /// What a crash or an injected error inside `Node::start` does, looked at before the
+    /// result is used (Sim 8.5). `None` if it has ended the node.
+    fn disturbed_start(
+        &mut self,
+        id: NodeId,
+        start: u64,
+        mut outcome: Started,
+        synced: &[Durable],
+    ) -> Result<Option<Started>, Failure> {
+        let disk = match &mut outcome {
+            Ok(node) => node.files_mut(),
+            Err(stopped) => &mut stopped.files,
+        };
+        let crashed = disk.process().crashed();
+        let failed = disk.process().failed();
+        // A crash wins, whatever the start has returned: a deletion at which the process ends
+        // is only reported, and `Ok` comes from a process that is dead.
+        if let Some(crashed) = crashed {
+            self.judge_start(id, start, synced)?;
+            let files = match outcome {
+                Ok(node) => node.into_files(),
+                Err(stopped) => stopped.files,
+            };
+            let operation = Some((crashed.operation, crashed.kind));
+            self.end_disk(id, crashed.tag, operation, files);
+            return Ok(None);
+        }
+        let Some(failed) = self.of_an_entry(failed) else {
+            return Ok(Some(outcome));
+        };
+        match outcome {
+            Err(stopped)
+                if matches!(stopped.error, StartError::Open(OpenError::Failed(_)))
+                    && failed.after == After::default() =>
+            {
+                self.judge_start(id, start, synced)?;
+                self.tell(id, failed);
+                self.write(trace::Event::Start {
+                    node: id,
+                    start,
+                    result: StartResult::StorageError,
+                });
+                self.end_disk(id, failed.tag, None, stopped.files);
+                Ok(None)
+            }
+            // A deletion of a file that isn't needed: the node may go on (rule K2), and the
+            // entry is over.
+            Ok(mut node) if failed.kind == Operation::Delete && a_deletion_was_reported(&node) => {
+                node.files_mut().process().take_failed();
+                self.tell(id, failed);
+                self.downfalls.remove(&failed.tag);
+                Ok(Some(Ok(node)))
+            }
+            outcome => went_on(id, &failed, None).map_or(Ok(Some(outcome)), Err),
+        }
+    }
+
+    /// What was synced before a start ended, and what waited since the node ended last.
+    fn judge_start(&mut self, id: NodeId, start: u64, synced: &[Durable]) -> Result<(), Failure> {
+        let event = self.trace.events().len() as u64;
+        let checked = self.checker.synced(id, synced, Row::Start, event);
+        self.judged(checked, start).map(drop)
     }
 
     /// The units to the next tick of a node, and the entry that chose them if they aren't
@@ -990,7 +1240,17 @@ impl Sim {
         let event = self.trace.events().len() as u64;
         // The row of the end has no start of a node.
         self.checked_at_end = self.judged(self.checker.at_end(event), 0)?;
-        Ok(())
+        // A node that is still up after an error has gone on, if nothing said so before.
+        let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
+        for id in ids {
+            let node = self.up(id, None);
+            let failed = node.and_then(|(node, _)| node.files_mut().process().failed());
+            let failed = self.of_an_entry(failed);
+            if let Some(verdict) = failed.and_then(|failed| went_on(id, &failed, None)) {
+                self.verdict.get_or_insert(verdict);
+            }
+        }
+        self.verdict.take().map_or(Ok(()), Err)
     }
 
     /// Handles events up to the time `deadline`, until `done` holds. Says whether it did.
@@ -1015,6 +1275,9 @@ impl Sim {
             }
             self.go_off();
             self.handle(event)?;
+            if let Some(verdict) = self.verdict.take() {
+                return Err(verdict);
+            }
             if done(self) {
                 return Ok(true);
             }
@@ -1099,13 +1362,26 @@ impl Sim {
                 Ok(())
             }
             Event::EntryEnds(number) => self.entry_ends(number),
-            Event::Restart { node, entry } => {
+            Event::Restart {
+                node,
+                entry,
+                second,
+            } => {
                 // A script may have started it already.
                 if self.status(node).is_some() {
                     return Ok(());
                 }
-                self.write(trace::Event::EntryEnds { entry });
-                self.start_again(node).map(|_| ())
+                // An entry with a second end is over only behind the recovery that it left
+                // alone.
+                if second.is_none() {
+                    self.write(trace::Event::EntryEnds { entry });
+                }
+                let waits = second.map(|(k, downfall)| (entry, k, downfall));
+                self.start_node(node, self.seed_after(node), self.period(node), waits)?;
+                if second.is_some() && self.status(node).is_some() {
+                    self.write(trace::Event::EntryEnds { entry });
+                }
+                self.work(node)
             }
             // Without a leader nothing happens and no number is used.
             Event::Command => match self.leader() {
@@ -1119,13 +1395,27 @@ impl Sim {
         let entry = &self.schedule[place];
         let (number, duration) = (entry.number, entry.fault.duration());
         let (node, active) = faults::resolve(&entry.fault, self.leader());
-        let crash = match entry.fault {
+        let end = match entry.fault {
             Fault::Crash {
                 power,
                 k,
                 restart_after,
+                second,
                 ..
-            } => Some((power, k, restart_after)),
+            } => {
+                let kind = if power {
+                    EndKind::PowerFailure
+                } else {
+                    EndKind::Killed
+                };
+                Some((kind, k, restart_after, second))
+            }
+            Fault::StorageError {
+                k,
+                restart_after,
+                second,
+                ..
+            } => Some((EndKind::StorageError, k, restart_after, second)),
             _ => None,
         };
         self.write(trace::Event::EntryBegins {
@@ -1136,8 +1426,8 @@ impl Sim {
             self.faults.begin(number, active);
             self.push(self.now + duration, Event::EntryEnds(number));
         }
-        if let Some((node, (power, k, restart_after))) = node.zip(crash) {
-            self.plan_crash(node, number, k, power, Some(restart_after));
+        if let Some((node, (kind, k, restart_after, second))) = node.zip(end) {
+            self.plan_fault(node, number, k, kind, Some(restart_after), second);
         }
     }
 
@@ -1208,20 +1498,20 @@ impl Sim {
             outbox
                 .answers
                 .retain(|_| process.operate(Operation::Answer).done());
-            if let Some(crashed) = process.crashed() {
-                // What was synced before the crash in this step.
-                let event = self.trace.events().len() as u64;
-                let checked = self.checker.synced(id, &synced, Row::Store, event);
-                let start = self.nodes.get(&id).map_or(0, |slot| slot.start);
-                self.judged(checked, start)?;
-                return self.crashed_step(id, outbox, crashed);
+            let crashed = process.crashed();
+            let failed = process.failed();
+            if let Some(crashed) = crashed {
+                return self.crashed_step(id, outbox, crashed, (&synced, failed));
             }
             // A `Ready` that takes several records waits for one sync.
             *busy = step == Step::Store { first: true };
+            let failed = self.of_an_entry(failed);
             let slot = self.nodes.get_mut(&id).expect("it was just stepped");
             let start = slot.start;
             let input = fed_input.then(|| slot.inbox.pop_front()).flatten();
             let node = slot.node.as_deref().expect("it was just stepped");
+            let before = self.checker.view(id).map(|view| view.durable.term);
+            let raising = raising(node, &step, before, slot.raising);
             let event = step_event(node, id, start, &step, input);
             // Only a sync changes what is durable.
             let durable = match (synced.last(), self.checker.view(id)) {
@@ -1231,6 +1521,15 @@ impl Sim {
                 (_, None) => durable_of(node.files().durable()),
             };
             let view = View::of(node, durable, self.checker.view(id));
+            slot.raising = raising;
+            // Judged behind the checks of the step, so that they name a record that isn't
+            // durable first. A node that stores goes on to at most the parts of one `Ready`.
+            let verdict = failed.and_then(|failed| went_on(id, &failed, Some(&step)));
+            let ended = matches!(step, Step::Ended(_)) && verdict.is_none();
+            let ended = failed.filter(|_| ended);
+            if let Some(failed) = failed {
+                self.tell(id, failed);
+            }
             if let Some(event) = event {
                 self.write(event);
             }
@@ -1240,16 +1539,7 @@ impl Sim {
             let number = (self.trace.events().len() as u64).saturating_sub(1);
             let checked = self.checker.synced(id, &synced, Row::Store, number);
             self.judged(checked, start)?;
-            let checked = match step {
-                Step::Feed(_) => self.checker.fed(view, number),
-                Step::Store { .. } => self.checker.stored(view, number),
-                Step::Advance => self.checker.advanced(view, number),
-                Step::Apply => self.checker.apply(view, number),
-                _ => {
-                    self.checker.observed(view);
-                    Ok(Vec::new())
-                }
-            };
+            let checked = self.check_step(view, &step, number);
             self.judged(checked, start)?;
             // The checks come first, so that they name a broken property before this.
             if let Step::Feed(Fed::Ignored(reason @ (Reason::Malformed | Reason::Impossible))) =
@@ -1259,6 +1549,15 @@ impl Sim {
             }
             for message in outbox.messages {
                 self.leave(start, message)?;
+            }
+            if let Some(verdict) = verdict
+                && !matches!(step, Step::Store { .. })
+            {
+                return Err(verdict);
+            }
+            if let Some(failed) = ended {
+                self.end_process(id, failed.tag, None);
+                return Ok(());
             }
             match step {
                 Step::Store { first: true } => {
@@ -1287,6 +1586,20 @@ impl Sim {
         });
     }
 
+    /// The checks of the row of this step (Sim 9.2).
+    fn check_step(&mut self, view: View, step: &Step, event: u64) -> Checked {
+        match step {
+            Step::Feed(_) => self.checker.fed(view, event),
+            Step::Store { .. } => self.checker.stored(view, event),
+            Step::Advance => self.checker.advanced(view, event),
+            Step::Apply => self.checker.apply(view, event),
+            _ => {
+                self.checker.observed(view);
+                Ok(Vec::new())
+            }
+        }
+    }
+
     /// A message leaves a node: it is checked, and then it enters the network.
     fn leave(&mut self, start: u64, message: Message) -> Result<(), Failure> {
         let number = self.trace.events().len() as u64;
@@ -1302,8 +1615,16 @@ impl Sim {
         id: NodeId,
         outbox: Outbox,
         crashed: Crashed,
+        (synced, failed): (&[Durable], Option<Failed>),
     ) -> Result<(), Failure> {
+        if let Some(failed) = self.of_an_entry(failed) {
+            self.tell(id, failed);
+        }
+        // What was synced before the crash in this step.
+        let event = self.trace.events().len() as u64;
+        let checked = self.checker.synced(id, synced, Row::Store, event);
         let start = self.nodes.get(&id).map_or(0, |slot| slot.start);
+        self.judged(checked, start)?;
         for message in outbox.messages {
             self.leave(start, message)?;
         }
@@ -1396,6 +1717,42 @@ impl Sim {
             });
         }
     }
+}
+
+/// `Some` if the `Ready` whose step this was raises the term, and `true` if it has parts left
+/// to store. `before` is what was durable until now, `so_far` what its first part gave.
+fn raising(
+    node: &SimNode,
+    step: &Step,
+    before: Option<Term>,
+    so_far: Option<bool>,
+) -> Option<bool> {
+    let Step::Store { first } = *step else {
+        return None;
+    };
+    let writing = node.files().writing()?;
+    let term = writing.record.hard_state.term;
+    let raises = if first {
+        before.is_some_and(|before| term > before)
+    } else {
+        so_far.is_some()
+    };
+    let last = match &writing.record.body {
+        Written::Entries(entries) => entries.last(),
+        Written::Snapshot { .. } => None,
+    };
+    raises.then(|| last.is_some_and(|last| node.log().last_index() > last.index))
+}
+
+/// Whether the start could not delete a file that it doesn't need.
+fn a_deletion_was_reported(node: &SimNode) -> bool {
+    let deletion = |cause: &Cause| matches!(cause, Cause::Operation(Operation::Delete, _));
+    node.reported().iter().any(|failed| deletion(&failed.cause))
+}
+
+/// The number of a refusal in the trace, from its code such as `F8`.
+fn number_of(code: &str) -> u8 {
+    code.trim_start_matches('F').parse().unwrap_or(0)
 }
 
 /// What recovery finds on a disk whose node ran until now.
@@ -1728,6 +2085,155 @@ mod tests {
         );
     }
 
+    /// Not the number of the first crash of a script.
+    const ENTRY: u64 = 100;
+
+    /// A leader whose disk has failed once, for an entry of the schedule, and which used a
+    /// file again. A node that does this has gone on (Sim 8.5).
+    fn gone_on() -> (Sim, NodeId) {
+        let (mut sim, leader, _, _) = led();
+        let downfall = Downfall {
+            kind: EndKind::StorageError,
+            done: false,
+            keep_unsynced: false,
+            restart_after: None,
+            second: None,
+            is_second: false,
+        };
+        sim.downfalls.insert(ENTRY, downfall);
+        let (node, _) = sim.up(leader, None).unwrap();
+        let process = node.files_mut().process();
+        let planned = Planned {
+            tag: ENTRY,
+            part: 0,
+        };
+        process.plan_error(1, planned);
+        for operation in [Operation::Write, Operation::Sync] {
+            let _ = process.operate(operation);
+        }
+        (sim, leader)
+    }
+
+    fn assert_gone_on(result: &Result<(), Failure>, leader: NodeId) {
+        assert!(
+            matches!(result, Err(Failure::WentOn { node, .. }) if *node == leader.0),
+            "{result:?}"
+        );
+    }
+
+    /// Self-test 2: the verdict comes behind the first step that doesn't store, when the node
+    /// ends for another reason, or at the end of the run.
+    #[test]
+    fn a_node_that_goes_on_after_an_error_fails_the_run() {
+        let (mut sim, leader) = gone_on();
+        let ran = sim.run_until(sim.now + 10 * TICK, |_| false).map(drop);
+        assert_gone_on(&ran, leader);
+    }
+
+    #[test]
+    fn a_node_that_went_on_and_then_crashed_fails_the_run() {
+        let (mut sim, leader) = gone_on();
+        sim.crash(leader, false, 0);
+        let ran = sim.run_until(sim.now + 10 * TICK, |_| false).map(drop);
+        assert_gone_on(&ran, leader);
+    }
+
+    #[test]
+    fn a_node_that_went_on_is_found_at_the_end_of_a_run() {
+        let (mut sim, leader) = gone_on();
+        assert_gone_on(&sim.check_all(), leader);
+    }
+
+    /// A node that is down, with a file on its disk that a start deletes.
+    fn down_with_an_unused_file() -> (Sim, NodeId) {
+        let (mut sim, leader, _, _) = led();
+        sim.crash(leader, false, 0);
+        let slot = sim.nodes.get_mut(&leader).unwrap();
+        let disk = slot.disk.as_mut().unwrap().disk_mut();
+        let name = "snapshot-0000000000000001.snap";
+        disk.create(name).unwrap();
+        disk.sync(name).unwrap();
+        disk.sync_folder().unwrap();
+        (sim, leader)
+    }
+
+    /// Starts the node with an end of this kind at operation `k` of its recovery. Gives the
+    /// event of the trace that says at which operation it came, if it came.
+    fn start_with_an_end(sim: &mut Sim, node: NodeId, kind: EndKind, k: u64) -> Option<Operation> {
+        let downfall = Downfall {
+            kind,
+            done: false,
+            keep_unsynced: false,
+            restart_after: None,
+            second: None,
+            is_second: true,
+        };
+        let from = sim.trace().events().len();
+        let seed = sim.seed_after(node);
+        let waits = Some((ENTRY, k, downfall));
+        sim.start_node(node, seed, sim.period(node), waits).unwrap();
+        let mut events = sim.trace().events()[from..].iter();
+        events.find_map(|traced| match traced.event {
+            trace::Event::StorageError { operation, .. } => Some(operation.1),
+            trace::Event::Crash { operation, .. } => Some(operation?.1),
+            _ => None,
+        })
+    }
+
+    /// Rule K2: a node goes on when it can't delete a file that it doesn't need. A process
+    /// that ends at that deletion is dead, although its start returns a node.
+    #[test]
+    fn a_failed_deletion_does_not_end_the_node() {
+        for kind in [EndKind::StorageError, EndKind::Killed] {
+            let deletion = (1..30).find_map(|k| {
+                let (mut sim, node) = down_with_an_unused_file();
+                let operation = start_with_an_end(&mut sim, node, kind, k);
+                (operation == Some(Operation::Delete)).then_some((sim, node))
+            });
+            let (mut sim, node) = deletion.expect("a start deletes the file");
+            let up = sim.status(node).is_some();
+            assert_eq!(up, kind == EndKind::StorageError, "{kind:?}");
+            assert!(sim.downfalls.is_empty(), "the entry is over");
+            sim.run_until(sim.now + 10 * TICK, |_| false).unwrap();
+            sim.check_all().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_changed_byte_is_found_when_the_process_ends_and_told_at_its_next_start() {
+        for second in [None, Some(EndKind::Killed), Some(EndKind::StorageError)] {
+            let (mut sim, leader, _, _) = led();
+            let (node, _) = sim.up(leader, None).unwrap();
+            let name = "segment-0000000000000001.wal";
+            let before = node.files().disk().read(name).unwrap();
+            change_a_byte(node.files_mut().disk_mut());
+            sim.crash(leader, false, 0);
+            // The byte is as before, so the start itself finds nothing.
+            let slot = sim.nodes.get_mut(&leader).unwrap();
+            let disk = slot.disk.as_mut().unwrap().disk_mut();
+            disk.write(name, 0, &before).unwrap();
+            disk.sync(name).unwrap();
+            let result = match second {
+                None => sim.start_again(leader).map(drop),
+                Some(kind) => {
+                    let downfall = Downfall {
+                        kind,
+                        done: false,
+                        keep_unsynced: false,
+                        restart_after: None,
+                        second: None,
+                        is_second: true,
+                    };
+                    let seed = sim.seed_after(leader);
+                    let waits = Some((ENTRY, 2, downfall));
+                    let period = sim.period(leader);
+                    sim.start_node(leader, seed, period, waits).map(drop)
+                }
+            };
+            assert_eq!(broken(result), Property::Recoverable, "{second:?}");
+        }
+    }
+
     #[test]
     fn a_second_vote_that_is_only_on_disk_is_found_at_the_end() {
         let (mut sim, _, _, term) = led();
@@ -1806,6 +2312,12 @@ mod tests {
         assert!(
             matches!(&failure, Failure::Start { error, .. } if error.contains("can't start")),
             "{failure}"
+        );
+        let last = sim.trace().events().last().map(|traced| &traced.event);
+        let refused = StartResult::Refused(8);
+        assert!(
+            matches!(last, Some(trace::Event::Start { result, .. }) if *result == refused),
+            "{last:?}"
         );
     }
 

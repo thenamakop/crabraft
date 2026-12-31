@@ -43,6 +43,44 @@ enum Since {
     More,
 }
 
+/// What only the disk can see of a run (Sim 8.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    lost: u64,
+    later_piece: u64,
+    removed: u64,
+    zeros: u64,
+    torn: u64,
+    tails_cut: u64,
+    leftovers: u64,
+    rewrites: u64,
+    between_parts: u64,
+}
+
+impl Tally {
+    /// Under the names of the counts of a run.
+    #[must_use]
+    pub fn counts(&self) -> [(&'static str, u64); 9] {
+        [
+            ("power failures that lost bytes", self.lost),
+            (
+                "power failures that kept a later piece and lost an earlier one",
+                self.later_piece,
+            ),
+            ("power failures that removed a file", self.removed),
+            ("power failures that showed zeros", self.zeros),
+            ("torn records", self.torn),
+            ("tails cut", self.tails_cut),
+            ("leftover segments removed", self.leftovers),
+            ("last records written again with an effect", self.rewrites),
+            (
+                "crashes between two parts that raise the term",
+                self.between_parts,
+            ),
+        ]
+    }
+}
+
 #[derive(Debug)]
 pub struct WatchedDisk {
     disk: Disk,
@@ -55,9 +93,25 @@ pub struct WatchedDisk {
     since: Since,
     /// What the last look found. `None` after anything that the next look can't build on.
     base: Option<Found>,
+    /// The last write of a process that lived: file, position and bytes.
+    last_write: Option<(String, u64, Vec<u8>)>,
+    tally: Tally,
     /// How often only the new record was checked, and how often the whole log was read.
     #[cfg(test)]
     ways: (u64, u64),
+}
+
+/// Whether the file holds these bytes there.
+fn holds(disk: &Disk, name: &str, at: u64, bytes: &[u8]) -> bool {
+    let content = disk.read(name).unwrap_or_default();
+    let at = usize::try_from(at).unwrap_or(usize::MAX);
+    content.get(at..at.saturating_add(bytes.len())) == Some(bytes)
+}
+
+/// Whether a write at the end of a file is there in part: something of it, and not all.
+fn torn(content: &[u8], at: u64, bytes: &[u8]) -> bool {
+    let at = usize::try_from(at).unwrap_or(usize::MAX);
+    content.len() > at && content.get(at..at.saturating_add(bytes.len())) != Some(bytes)
 }
 
 /// The record that these bytes are, if they are one with entries or a snapshot.
@@ -95,6 +149,8 @@ impl WatchedDisk {
             starting: false,
             since: Since::Nothing,
             base: None,
+            last_write: None,
+            tally: Tally::default(),
             #[cfg(test)]
             ways: (0, 0),
         }
@@ -119,9 +175,33 @@ impl WatchedDisk {
     /// The process has ended: the whole log is read (Sim 7.5). The result waits with those of
     /// the syncs, so that the checks see it before a start repairs the log.
     pub fn ended(&mut self) {
+        if let Some((name, at, bytes)) = self.last_write.take()
+            && let Ok(content) = self.disk.read(&name)
+        {
+            self.tally.torn += u64::from(torn(&content, at, &bytes));
+        }
         self.base = None;
         self.calculate(None);
         self.base = None;
+    }
+
+    /// The power fails, and what that did is counted.
+    pub fn power_failure(&mut self, choose: &mut dyn FnMut(u64) -> u64) {
+        let survived = self.disk_mut().power_failure(choose);
+        self.tally.lost += u64::from(survived.lost);
+        self.tally.later_piece += u64::from(survived.later_piece);
+        self.tally.removed += u64::from(survived.removed);
+        self.tally.zeros += u64::from(survived.zeros);
+    }
+
+    #[must_use]
+    pub fn tally(&self) -> Tally {
+        self.tally
+    }
+
+    /// A process ended between two records of a `Ready` that raises the term.
+    pub fn ended_between_parts(&mut self) {
+        self.tally.between_parts += 1;
     }
 
     /// From here to [`WatchedDisk::end_start`] nothing that is written is a new record.
@@ -161,11 +241,16 @@ impl WatchedDisk {
         recover(&self.disk, &self.identity).map(|found| found.restored)
     }
 
-    /// Step one of recovery on the image of what is durable.
-    fn recovered(&self) -> Result<Found, Refusal> {
+    /// The disk as a power failure would certainly leave it.
+    fn image(&self) -> Disk {
         let mut image = self.disk.clone();
         image.power_failure(&mut |_| 0);
-        recover(&image, &self.identity)
+        image
+    }
+
+    /// Step one of recovery on the image of what is durable.
+    fn recovered(&self) -> Result<Found, Refusal> {
+        recover(&self.image(), &self.identity)
     }
 
     /// Takes the record that was written and synced since the last look, without reading the
@@ -246,13 +331,22 @@ impl Files for WatchedDisk {
             },
             _ => Since::More,
         };
+        if self.disk.process().crashed().is_none() {
+            self.last_write = Some((name.to_owned(), at, bytes.to_vec()));
+        }
+        // What a start writes is the last record again. It has an effect if a power failure
+        // would not have left it.
+        let effect = self.starting && !holds(&self.image(), name, at, bytes);
         let done = self.disk.write(name, at, bytes);
+        self.tally.rewrites += u64::from(effect && done.is_ok());
         self.kept(done)
     }
 
     fn set_len(&mut self, name: &str, len: u64) -> Result<(), FileError> {
         self.changed();
         let done = self.disk.set_len(name, len);
+        // A start cuts a torn tail to a length above 0, and empties a leftover segment to 0.
+        self.tally.tails_cut += u64::from(self.starting && len > 0 && done.is_ok());
         self.kept(done)
     }
 
@@ -285,6 +379,8 @@ impl Files for WatchedDisk {
     fn delete(&mut self, name: &str) -> Result<(), FileError> {
         self.changed();
         let done = self.disk.delete(name);
+        let leftover = self.starting && segment_id(name).is_some() && done.is_ok();
+        self.tally.leftovers += u64::from(leftover);
         self.kept(done)
     }
 

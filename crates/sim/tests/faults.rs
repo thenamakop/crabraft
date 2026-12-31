@@ -616,6 +616,7 @@ fn crash(number: u64, at: u64, node: NodeId, power: bool, k: u64, ticks: u64) ->
         power,
         k,
         restart_after: ticks * TICK,
+        second: None,
     };
     entry(number, at, fault)
 }

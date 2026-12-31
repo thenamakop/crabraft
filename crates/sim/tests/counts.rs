@@ -48,6 +48,7 @@ fn crash(node: u64, power: bool) -> Fault {
         power,
         k: 0,
         restart_after: 5 * TICK,
+        second: None,
     }
 }
 
