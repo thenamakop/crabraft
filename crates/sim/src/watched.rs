@@ -116,7 +116,6 @@ impl WatchedDisk {
         &mut self.disk
     }
 
-    /// From here to [`WatchedDisk::end_start`] nothing that is written is a new record.
     /// The process has ended: the whole log is read (Sim 7.5). The result waits with those of
     /// the syncs, so that the checks see it before a start repairs the log.
     pub fn ended(&mut self) {
@@ -125,6 +124,7 @@ impl WatchedDisk {
         self.base = None;
     }
 
+    /// From here to [`WatchedDisk::end_start`] nothing that is written is a new record.
     pub fn begin_start(&mut self) {
         self.starting = true;
         self.writing = None;
@@ -447,6 +447,61 @@ mod tests {
                 other => panic!("damage {damage}: {other:?}"),
             }
         }
+    }
+
+    fn one_entry(index: u64) -> format::Content {
+        format::Content::Entries(vec![Entry {
+            index: LogIndex(index),
+            term: Term(1),
+            payload: Payload::Noop,
+        }])
+    }
+
+    /// The next sync after a failed one doesn't make the record durable (rule K2).
+    #[test]
+    fn a_sync_after_a_failed_one_changes_nothing() {
+        let name = "segment-0000000000000001.wal";
+        let mut log = log();
+        log.store(term(1), &[]).unwrap();
+        let files = log.files_mut();
+        files.take_synced();
+        let (at, bytes) = planted(files, 4, &one_entry(1));
+        // The write is the next operation, and the sync the one behind it.
+        files.process().plan_error(2, Planned { tag: 0, part: 0 });
+        files.write(name, at, &bytes).unwrap();
+        files.sync(name).unwrap_err();
+        files.sync(name).unwrap();
+        assert_eq!(files.take_synced()[0].as_ref().unwrap().entries, []);
+    }
+
+    /// The sync of another file says nothing about a record.
+    #[test]
+    fn a_sync_of_another_file_does_not_make_a_record_durable() {
+        let mut log = log();
+        log.store(term(1), &[]).unwrap();
+        let files = log.files_mut();
+        files.take_synced();
+        let (at, bytes) = planted(files, 4, &one_entry(1));
+        files
+            .write("segment-0000000000000001.wal", at, &bytes)
+            .unwrap();
+        files.sync("LOCK").unwrap();
+        assert_eq!(files.take_synced()[0].as_ref().unwrap().entries, []);
+    }
+
+    /// A record that leaves a gap behind the log is refused (F10).
+    #[test]
+    fn a_record_that_contradicts_the_log_is_refused() {
+        let name = "segment-0000000000000001.wal";
+        let mut log = log();
+        log.store(term(1), &[]).unwrap();
+        let files = log.files_mut();
+        files.take_synced();
+        let (at, bytes) = planted(files, 4, &one_entry(5));
+        files.write(name, at, &bytes).unwrap();
+        files.sync(name).unwrap();
+        let synced = files.take_synced();
+        assert_eq!(synced[0].as_ref().unwrap_err().reason.code(), "F10");
     }
 
     /// What a run of one seed has done, so that the test can't pass without its inputs.
