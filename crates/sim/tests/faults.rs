@@ -597,15 +597,13 @@ fn a_node_that_is_down_loses_it_and_a_restarted_one_gets_it() {
     }
 }
 
-/// A number of an entry whose stream says this: the operation at the crash is done or not,
-/// and an unsynced record survives a power failure or not. The first two numbers that the
-/// stream draws after the core seeds, in this order.
-fn number_with(done: bool, keep: bool) -> u64 {
+/// A number of an entry whose stream says that the sync, the message or the answer at its
+/// crash is done, or not: the first number behind the core seeds.
+fn number_with(done: bool) -> u64 {
     (0..1000)
         .find(|&number| {
             let (_, _, mut details) = entry_stream(SEED, number);
-            let drawn = (below(&mut details, 2) == 1, below(&mut details, 2) == 1);
-            drawn == (done, keep)
+            (below(&mut details, 2) == 1) == done
         })
         .unwrap()
 }
@@ -671,13 +669,13 @@ fn answers(sim: &Sim) -> Vec<(u64, Answer)> {
 fn a_killed_process_keeps_its_unsynced_record() {
     let (node, store) = first_store();
     // The write is the first operation of the node, the sync its second one.
-    let entry = crash(number_with(false, false), 0, node, false, 2, 5);
+    let entry = crash(number_with(false), 0, node, false, 2, 5);
     let mut sim = run(vec![entry], store);
     assert_eq!(sim.status(node), None);
     let (durable, found) = kept(&sim, node);
     assert_eq!(durable, Restored::default());
     assert_ne!(found, durable, "the record is written and not synced");
-    assert_eq!(crashes(&sim)[0].operation, Some((3, Operation::Sync)));
+    assert_eq!(crashes(&sim)[0].operation, Some((4, Operation::Sync)));
     sim.run_until(store + 5 * TICK, |_| false).unwrap();
     assert!(sim.status(node).is_some());
     assert_eq!(sim.durable(node), Some(found), "the start has synced it");
@@ -686,13 +684,17 @@ fn a_killed_process_keeps_its_unsynced_record() {
 #[test]
 fn a_power_failure_can_drop_it() {
     let (node, store) = first_store();
-    for keep in [false, true] {
-        let entry = crash(number_with(false, keep), 0, node, true, 2, 5);
+    // What survives is chosen by the stream of the entry: some number keeps the record, and
+    // some other one loses it.
+    let mut kept_it = BTreeSet::new();
+    for number in 0..64 {
+        let entry = crash(number, 0, node, true, 2, 5);
         let sim = run(vec![entry], store);
         let (durable, found) = kept(&sim, node);
-        assert_eq!(durable, found, "keep {keep}");
-        assert_eq!(durable != Restored::default(), keep, "keep {keep}");
+        assert_eq!(durable, found, "number {number}");
+        kept_it.insert(durable != Restored::default());
     }
+    assert_eq!(kept_it, BTreeSet::from([false, true]));
 }
 
 #[test]
@@ -734,7 +736,7 @@ fn after_a_crash_at_the_first_message_no_later_one_enters() {
         .collect();
     assert_eq!(round.len(), 2, "one heartbeat for each follower");
     for (done, left) in [(false, 0), (true, 1)] {
-        let entry = crash(number_with(done, false), T, leader, false, 1, 100);
+        let entry = crash(number_with(done), T, leader, false, 1, 100);
         let sim = run(vec![entry], T + 5 * TICK);
         let sent = sends(&sim)
             .into_iter()
@@ -748,7 +750,7 @@ fn after_a_crash_at_the_first_message_no_later_one_enters() {
 #[test]
 fn a_message_sent_before_a_crash_is_checked() {
     let (node, _) = first_store();
-    let entry = crash(number_with(true, false), 0, node, false, 3, 5);
+    let entry = crash(number_with(true), 0, node, false, 3, 5);
     let sim = run(vec![entry], 20 * TICK);
     let crashed = &crashes(&sim)[0];
     let events = sim.trace().events().iter();
@@ -779,9 +781,9 @@ fn a_vote_that_leaves_in_a_crash_is_in_the_record() {
     let (voter, candidate, term, at) = replies.next().unwrap();
     // Its write, its sync, and then the reply.
     for (done, known) in [(false, None), (true, Some(candidate))] {
-        let entry = crash(number_with(done, false), 0, voter, false, 3, 100);
+        let entry = crash(number_with(done), 0, voter, false, 3, 100);
         let sim = run(vec![entry], at);
-        assert_eq!(crashes(&sim)[0].operation, Some((4, Operation::Message)));
+        assert_eq!(crashes(&sim)[0].operation, Some((5, Operation::Message)));
         assert_eq!(sim.record().vote(voter, term), known, "done {done}");
     }
 }
@@ -807,7 +809,7 @@ fn an_answer_before_a_crash_is_in_the_trace() {
 fn an_answer_at_a_crash_leaves_or_not_by_chance() {
     let (_, follower) = roles();
     for (done, left) in [(false, 0), (true, 1)] {
-        let entry = crash(number_with(done, false), T, follower, false, 1, 100);
+        let entry = crash(number_with(done), T, follower, false, 1, 100);
         let mut sim = run(vec![entry], T);
         sim.propose(follower, vec![1]).unwrap();
         let crashed = &crashes(&sim)[0];

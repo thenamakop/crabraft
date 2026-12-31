@@ -1,5 +1,5 @@
-//! Storage errors and the second end of an entry, played by script (Sim 6.2, 8.5). Every run
-//! has three nodes and the settings of a script.
+//! Storage errors, the second end of an entry and a split `Ready`, played by script (Sim 6.2,
+//! 8.5). Every run has three nodes and the settings of a script.
 
 use crabraft_core::{Config, ENTRY_OVERHEAD, MAX_COMMAND_BYTES, NodeId, Restored};
 use crabraft_sim::Sim;
@@ -145,6 +145,33 @@ fn sends_from(sim: &Sim, node: NodeId) -> usize {
             |traced| matches!(&traced.event, Event::Send { message, .. } if message.from == node),
         )
         .count()
+}
+
+/// A follower that was down gets the entries that it missed in one message, and so in one
+/// `Ready`, which takes several records.
+#[test]
+fn a_split_ready_is_stored_before_it_is_sent() {
+    let mut settings = Settings::script(3);
+    // Room for one of the commands below.
+    settings.record_bytes = 200;
+    let mut sim = Sim::new(SEED, settings).unwrap();
+    sim.run_until(T, |_| false).unwrap();
+    let leader = sim.leader().unwrap();
+    let node = (1..=3).map(NodeId).find(|&node| node != leader).unwrap();
+    sim.crash(node, false, 0);
+    for byte in 0..6 {
+        sim.propose(leader, vec![byte; 150]).unwrap();
+    }
+    sim.run_until(T + 10 * TICK, |_| false).unwrap();
+    let last = sim.status(leader).unwrap().applied;
+    let before = sim.counts()["split Readys"];
+    sim.start_again(node).unwrap();
+    let caught_up = |sim: &Sim| sim.status(node).unwrap().applied >= last;
+    assert!(
+        sim.run_until(T + 100 * TICK, caught_up).unwrap(),
+        "it waits"
+    );
+    assert!(sim.counts()["split Readys"] > before);
 }
 
 /// The first store of a run is a candidate's term and vote: a write and a sync. The sync

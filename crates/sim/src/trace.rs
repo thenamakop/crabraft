@@ -16,7 +16,7 @@ use crate::schedule::{EndKind, Entry as Scheduled, Fault, Second, Shape, Target}
 use crate::settings::Settings;
 
 /// The version of the trace format.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 /// What the trace says about a node after a step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +28,24 @@ pub struct Summary {
     pub applied: LogIndex,
     pub persisted: LogIndex,
     pub last: LogIndex,
+}
+
+/// A file that the end of a process has left.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Left {
+    pub name: String,
+    pub len: u64,
+    /// XXH64 of the content, with seed 0.
+    pub hash: u64,
+}
+
+#[must_use]
+pub fn left(name: String, content: &[u8]) -> Left {
+    Left {
+        name,
+        len: content.len() as u64,
+        hash: XxHash64::oneshot(0, content),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +166,8 @@ pub enum Event {
         power: bool,
         /// The second end of its entry, during the recovery.
         second: bool,
+        /// What the end has left on the disk, sorted by name.
+        files: Vec<Left>,
     },
     /// A file operation has returned an error that an entry asked for.
     StorageError {
@@ -410,10 +430,7 @@ fn put_fault(out: &mut Vec<u8>, fault: &Fault) {
             put_u8(out, *power);
             put_u64(out, *k);
             put_u64(out, *restart_after);
-            // A crash without one writes nothing, so that the hashes of before stay.
-            if second.is_some() {
-                put_second(out, *second);
-            }
+            put_second(out, *second);
         }
         Fault::StorageError {
             target,
@@ -775,13 +792,20 @@ pub fn encode(traced: &Traced, out: &mut Vec<u8>) {
             operation,
             power,
             second,
+            files,
         } => {
             put_u64(out, node.0);
-            // 0 is between two steps. The files that are left are not written yet.
+            // 0 is between two steps.
             let operation = operation.map_or((0, 0), |(n, kind)| (n, operation_kind(kind)));
             put_end(out, *start, *entry, *second, operation);
             put_u8(out, *power);
-            put_len(out, 0);
+            put_len(out, files.len());
+            for file in files {
+                put_len(out, file.name.len());
+                out.extend_from_slice(file.name.as_bytes());
+                put_u64(out, file.len);
+                put_u64(out, file.hash);
+            }
         }
         Event::StorageError {
             node,
@@ -989,7 +1013,7 @@ mod tests {
             event,
             1,
             &[
-                &1u16.to_le_bytes(),
+                &2u16.to_le_bytes(),
                 &n(9),
                 &n(3),
                 &len(3),
@@ -1086,7 +1110,7 @@ mod tests {
         let listed = [
             &len(7)[..],
             // Crash: no node, power, k, time until restart.
-            &[&n(0)[..], &n(100), &[1], &[0], &[1], &n(3), &n(4000)].concat(),
+            &[&n(0)[..], &n(100), &[1], &[0], &[1], &n(3), &n(4000), &[0]].concat(),
             &[&n(1)[..], &n(101), &[3], &[1], &n(2), &n(11)].concat(),
             &[&n(2)[..], &n(102), &[4], &[1], &n(2), &n(12), &n(13)].concat(),
             &[&n(3)[..], &n(103), &[5], &[1], &n(2), &n(14), &n(15)].concat(),
@@ -1145,6 +1169,7 @@ mod tests {
             operation,
             power,
             second: false,
+            files: Vec::new(),
         };
         let head = [&n(2)[..], &n(3), &n(6), &[1]].concat();
         let kinds = [
@@ -1167,6 +1192,50 @@ mod tests {
         expect(crash(None, false), 13, &fields);
     }
 
+    /// The bytes of an example of the design of the ticket, which were calculated outside of
+    /// this code.
+    fn example(event: Event, text: &str) {
+        let traced = Traced {
+            number: 3,
+            time: 500,
+            event,
+        };
+        let mut bytes = Vec::new();
+        encode(&traced, &mut bytes);
+        let digits: String = text.split_whitespace().collect();
+        let expected: Vec<u8> = (0..digits.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&digits[at..at + 2], 16).unwrap())
+            .collect();
+        assert_eq!(bytes, expected, "{:?}", traced.event);
+    }
+
+    /// Node 2, start 3, entry 4, second end, operation 2, a sync, a power failure, the lock
+    /// and a segment that holds `abc`.
+    #[test]
+    fn the_bytes_of_a_crash_with_the_files_that_are_left() {
+        let crash = Event::Crash {
+            node: NodeId(2),
+            start: 3,
+            entry: 4,
+            operation: Some((2, Operation::Sync)),
+            power: true,
+            second: true,
+            files: vec![
+                left("LOCK".to_owned(), b""),
+                left("segment-0000000000000001.wal".to_owned(), b"abc"),
+            ],
+        };
+        example(
+            crash,
+            "0d 0300000000000000 f401000000000000 0200000000000000 0300000000000000 \
+             0400000000000000 02 0200000000000000 02 01 02000000 \
+             04000000 4c4f434b 0000000000000000 99e9d85137db46ef \
+             1c000000 7365676d656e742d303030303030303030303030303030312e77616c \
+             0300000000000000 990977adf52cbc44",
+        );
+    }
+
     /// Node 2, start 3, entry 4, first end, operation 7, a sync. The expected bytes are those
     /// of the design of the ticket, calculated outside of this code.
     #[test]
@@ -1182,6 +1251,18 @@ mod tests {
             };
             expect(error, 14, &[&n(2), &n(3), &n(4), &[end], &n(7), &[2]]);
         }
+        let error = Event::StorageError {
+            node: NodeId(2),
+            start: 3,
+            entry: 4,
+            second: false,
+            operation: (7, Operation::Sync),
+        };
+        example(
+            error,
+            "0e 0300000000000000 f401000000000000 0200000000000000 0300000000000000 \
+             0400000000000000 01 0700000000000000 02",
+        );
     }
 
     /// The second end of a crash, and a storage error with a second end.
@@ -1287,6 +1368,34 @@ mod tests {
         expect(tick, 6, &[&n(1), &[4], &[9], &summary_bytes()]);
     }
 
+    /// Node 1, segment 2, one no-op at index 4, number 9, term 5, a vote for node 2.
+    #[test]
+    fn the_bytes_of_the_example_of_a_store() {
+        let record = Record {
+            hard_state: HardState {
+                term: Term(5),
+                vote: Some(NodeId(2)),
+            },
+            body: RecordBody::Entries(vec![Entry {
+                index: LogIndex(4),
+                term: Term(5),
+                payload: Payload::Noop,
+            }]),
+        };
+        let event = Event::Store {
+            node: NodeId(1),
+            segment: 2,
+            sequence: 9,
+            record,
+        };
+        example(
+            event,
+            "07 0300000000000000 f401000000000000 0100000000000000 0200000000000000 01 \
+             0900000000000000 0500000000000000 01 0200000000000000 0400000000000000 \
+             01000000 0500000000000000 01000000 00 00",
+        );
+    }
+
     #[test]
     fn the_bytes_of_a_store() {
         let record = Record {
@@ -1309,8 +1418,8 @@ mod tests {
         };
         let event = Event::Store {
             node: NodeId(1),
-            segment: 0,
-            sequence: 2,
+            segment: 2,
+            sequence: 9,
             record,
         };
         expect(
@@ -1318,9 +1427,9 @@ mod tests {
             7,
             &[
                 &n(1),
-                &n(0),
-                &[1],
                 &n(2),
+                &[1],
+                &n(9),
                 &n(5),
                 &[0],
                 &n(3),

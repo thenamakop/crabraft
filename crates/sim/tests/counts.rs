@@ -122,13 +122,14 @@ fn the_sweep_prints_its_counts() {
     }
 }
 
-/// The run of a seed without the pauses of its schedule.
+/// The run of a seed as the sweep makes it, without the pauses of its schedule.
 fn without_pauses(seed: u64, slot: &mut Option<Sim>) -> Result<Outcome, Failure> {
     let settings = Settings::draw(seed);
     let mut schedule = schedule::draw(seed, &settings);
     schedule.retain(|entry| !matches!(entry.fault, Fault::Pause { .. }));
-    slot.insert(Sim::with_schedule(seed, settings, schedule)?)
-        .play()
+    let mut sim = Sim::with_schedule(seed, settings, schedule)?;
+    sim.seed_commands();
+    slot.insert(sim).play()
 }
 
 #[test]

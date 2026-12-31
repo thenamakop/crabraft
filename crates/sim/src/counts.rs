@@ -41,16 +41,11 @@ pub const PROMISED: &[&str] = &[
     "messages lost",
     "messages doubled",
     "messages held",
-];
-
-/// Counted and printed. A sweep fails for none of them yet.
-pub const REPORTED: &[&str] = &[
     "storage error",
     "storage error at a sync of a file",
     "storage error at a sync of a folder",
     "storage error at a write or a new length",
     "storage error at a creation",
-    "storage error at a deletion",
     "second end: killed",
     "second end: power failure",
     "second end: storage error",
@@ -64,6 +59,12 @@ pub const REPORTED: &[&str] = &[
     "tails cut",
     "leftover segments removed",
     "last records written again with an effect",
+];
+
+/// Counted and printed, and a sweep fails for none of them: no node deletes a file before
+/// Phase 8, and a crash between two parts has a script of its own (Sim 8.4).
+pub const REPORTED: &[&str] = &[
+    "storage error at a deletion",
     "crashes between two parts that raise the term",
 ];
 

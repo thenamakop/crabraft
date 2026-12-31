@@ -133,10 +133,10 @@ pub struct Entry {
     pub fault: Fault,
 }
 
-/// The kinds in the order of Sim 6.2. Storage error and operation have no entries yet.
+/// The kinds in the order of Sim 6.2. Operation has no entries yet.
 const KINDS: [Option<Kind>; 9] = [
     Some(Kind::Crash),
-    None,
+    Some(Kind::StorageError),
     Some(Kind::Pause),
     Some(Kind::SlowDisk),
     Some(Kind::TickRate),
@@ -149,6 +149,7 @@ const KINDS: [Option<Kind>; 9] = [
 #[derive(Clone, Copy)]
 enum Kind {
     Crash,
+    StorageError,
     Pause,
     SlowDisk,
     TickRate,
@@ -167,11 +168,14 @@ pub fn draw(seed: u64, settings: &Settings) -> Vec<Entry> {
     let mut rng = stream(seed, SCHEDULE);
     let mut draw = Draw(|n| below(&mut rng, n));
     let chosen = KINDS.map(|kind| (draw.coin(), kind));
-    let mut entries = Vec::new();
-    for kind in chosen
+    let used = chosen
         .into_iter()
-        .filter_map(|(used, kind)| kind.filter(|_| used))
-    {
+        .filter_map(|(used, kind)| kind.filter(|_| used));
+    // The storage errors came later, so their entries come behind all others.
+    let mut used: Vec<Kind> = used.collect();
+    used.sort_by_key(|&kind| matches!(kind, Kind::StorageError));
+    let mut entries = Vec::new();
+    for kind in used {
         for _ in 0..draw.range(1, 6) {
             let at = draw.0(settings.faulty_ticks * TICK);
             let fault = draw.fault(kind, settings.nodes);
@@ -233,6 +237,17 @@ impl<F: FnMut(u64) -> u64> Draw<F> {
         order
     }
 
+    /// Whether there is a second end, at which operation of the recovery, and of which kind.
+    fn second(&mut self) -> Option<Second> {
+        let [whether, k, kind] = [4, 10, 3].map(|n| self.0(n));
+        let kind = match kind {
+            0 => EndKind::Killed,
+            1 => EndKind::PowerFailure,
+            _ => EndKind::StorageError,
+        };
+        (whether == 0).then_some(Second { kind, k: k + 1 })
+    }
+
     fn fault(&mut self, kind: Kind, nodes: u64) -> Fault {
         match kind {
             Kind::Crash => {
@@ -241,18 +256,20 @@ impl<F: FnMut(u64) -> u64> Draw<F> {
                 let k = self.range(1, 30);
                 let power = self.coin();
                 let restart_after = self.ticks(1, 50);
-                // A second end comes in Phase 4: whether, at which operation, and of which kind.
-                for n in [4, 10, 3] {
-                    self.0(n);
-                }
                 Fault::Crash {
                     target,
                     power,
                     k: if at_once { 0 } else { k },
                     restart_after,
-                    second: None,
+                    second: self.second(),
                 }
             }
+            Kind::StorageError => Fault::StorageError {
+                target: self.target(nodes),
+                k: self.range(1, 30),
+                restart_after: self.ticks(1, 50),
+                second: self.second(),
+            },
             Kind::Pause => Fault::Pause {
                 target: self.target(nodes),
                 duration: self.ticks(1, 100),
