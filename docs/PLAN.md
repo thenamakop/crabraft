@@ -26,7 +26,7 @@ crabraft's purpose is to implement Raft **and demonstrate its correctness under 
 | --- | --- | --- |
 | G1 | A correct Raft core: election, replication, commitment, persistence | Five safety properties checked after every step across seed sweeps |
 | G2 | A linearizable KV API with exactly-once retries | Checker verdicts on simulated and real histories; scripted duplicate and stale-read tests |
-| G3 | Durable storage that survives a crash at any write point | Crash-point tests; torn-write tests |
+| G3 | Durable storage: within the documented limits, after a crash at any file operation a node starts with all that it promised, or refuses to start | Crash-point and torn-write tests on a simulated disk; limits in the [Raft core design](designs/raft-core.md), section 13.10 |
 | G4 | Deterministic simulation with a rich fault model | Identical trace hashes across runs and operating systems |
 | G5 | Tests that catch real bugs | Mutation campaign: 29 injected bugs in the product and 25 in the test tools; detector and seeds-to-detection for each |
 | G6 | A real, runnable cluster | Local 3/5-node cluster, `crabctl` CLI, process-level chaos with checked histories |
@@ -113,8 +113,9 @@ The simulator checks this contract as the promises C1 to C5 and reports, for exa
 
 - WAL segments of framed records, rolled over at a fixed size. Each record starts with 50 fixed bytes: length, CRC32C, segment id, position, sequence number, type, term and vote.
 - Term and vote are part of every record. They have no file of their own ([ADR 0009](adr/0009-term-and-vote-in-the-log.md)).
-- Recovery works in two steps: it reads and decides, and only then changes anything. It truncates a torn tail, refuses corruption in the middle of the log, and names the reason for every refusal ([ADR 0010](adr/0010-log-record-format-and-recovery.md)).
-- Windows note: directories can't be synced the way POSIX allows, and file-sync semantics differ. The Raft core design, section 13.10, lists what is guaranteed on each OS, and Phase 4 tests it.
+- Recovery works in two steps: it reads and decides, and only then changes anything. It truncates a torn tail, refuses damage that valid records follow, and names the reason for every refusal. Damage that reaches the end of the log looks like a torn write and is cut ([ADR 0010](adr/0010-log-record-format-and-recovery.md)).
+- Windows note: the content of records is synced, but folder entries have no documented guarantee, so a power failure can lose files; a lost segment that the log needs is detected.
+- Power failures are only simulated, and they assume that a sync which reports success was done. A test that kills the real program comes in Phase 7. The Raft core design, section 13.10, says what may be claimed on each OS.
 - A simulated disk tracks what was synced, so that a simulated power failure can lose, keep or mix the rest.
 
 *Details:* [Raft core design](designs/raft-core.md), sections 13 and 14; [simulation design](designs/simulation-and-checking.md), section 7.
@@ -125,14 +126,14 @@ Length-delimited frames over TCP carrying versioned, serialized messages ([ADR 0
 
 ## 5. Test strategy
 
-| Layer | What it proves | Where |
+| Layer | What it checks | Where |
 | --- | --- | --- |
 | Unit and property tests | Local logic: log operations, codecs, session table | In-crate, proptest |
 | Scripted scenarios | Known tricky cases, including the paper's Figure 8 | `crates/sim/tests` |
 | Seed sweeps | Safety under random faults; a fixed, measured number of seeds per CI run, other seeds every night | `crates/sim/tests` |
 | Linearizability | Client-visible correctness of every simulated and real run | `crabraft-check` |
 | Checker validation | The checker itself: hand-written histories and differential testing against brute force | `crabraft-check` tests |
-| Crash-point tests | Recovery after a crash at every write and sync | `crabraft-storage` |
+| Crash-point tests | Recovery after a crash at every file operation, on a simulated disk | `crabraft-storage` |
 | Mutation campaign | The tests catch real bugs | Patches applied and reverted, results in the write-up |
 | turmoil tests | Runtime and transport under deterministic network faults | `crabraft-server` tests |
 | Process chaos | The real binary under kills and restarts, history checked | `scripts/chaos.*` |
@@ -192,7 +193,7 @@ Total: about 7–9 weeks of part-time work, alongside flakeverdict.
 | Subtle safety bugs | Properties checked after every step, checker on every seed, mutation campaign, independent reviews of safety code |
 | A wrong checker that passes everything | Hand-written histories, differential testing against brute force, mutants that must be caught |
 | Non-determinism sneaking into the simulator | Determinism rules, trace hash tests on two operating systems |
-| Windows durability semantics | Documented per OS; crash-point tests on both |
+| Windows durability semantics | Limits documented per OS; a lost segment that the log needs is detected; power failures are only simulated |
 | Maelstrom tooling on Windows | Run inside WSL; documented fallback |
 | Scope creep (membership changes, leases) | Explicit non-goals; roadmap entries instead |
 

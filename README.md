@@ -2,7 +2,7 @@
 
 **A Raft key-value store you can break on purpose.** crabraft replicates a key-value store across 3 or 5 nodes with the Raft consensus algorithm, written in Rust. Its main feature is the testing: a deterministic simulator throws partitions, crashes and message chaos at the cluster, and a linearizability checker searches every run for an answer that clients should never have seen.
 
-> Status: **pre-alpha, in active development.** This README describes the planned v0.1.0; the [plan](docs/PLAN.md) has the full design and roadmap.
+> Status: **pre-alpha, in active development.** This README describes the planned v0.1.0; the [plan](docs/PLAN.md) has the full design and roadmap. What holds today for crashes and power failures is under [Durability](#durability).
 
 ## Why this exists
 
@@ -43,6 +43,28 @@ Consensus code is famous for bugs that only appear under one unlucky interleavin
 
  crabraft-check: linearizability of recorded client histories (simulated or real)
 ```
+
+## Durability
+
+This section describes what is built today: the log, its recovery and the creation of a node, in `crabraft-storage`. There is no server yet. The full list is in [section 13.10 of the Raft design](docs/designs/raft-core.md#1310-documented-limits).
+
+**Simulated.** Crashes, power failures and storage errors happen on a simulated disk. A killed process keeps what it wrote. A power failure can keep, lose or mix what wasn't synced, and a new file can show zeros where data was lost. Recovery is also designed for old blocks there, but the simulated disk doesn't produce them yet.
+
+Creating a node, recovery and the single file operations also run on real files in tests. Appending to the log and starting a new segment run only on the simulated disk. No test cuts the power, and no test kills a process while it writes. The test that kills the real program comes with that program, in Phase 7. Until then, what a killed process leaves behind is only simulated. The one test that kills a real process checks only that the lock on the folder is freed.
+
+**Assumed.** A sync that reports success has made the data durable, and on Linux a folder sync has done the same for file names. A power failure during a write doesn't damage other bytes, not even in the same sector. Network file systems aren't covered, and neither is ext4 with `data=journal`.
+
+**Not guaranteed on Windows.** The content of records is synced, but folder entries have no documented guarantee, so a power failure can lose whole files, or the node's whole folder. A missing folder or lock file, or a missing segment that the log needs, is detected, and the node refuses to start. A node that was in use can then look like one whose creation never finished, so never create a node again if its creation ever reported success. What happens after a failed `FlushFileBuffers` is unknown.
+
+**Not detected by recovery.** In these cases a node starts, although it may have forgotten a promise or may break one:
+
+- Its last records are damaged or gone, and nothing valid follows them. Recovery takes this for a write that didn't finish and cuts it, even if it had been synced.
+- An older copy of its folder was put back.
+- Another machine runs the same node id with its own folder.
+- It was created again after its files were lost.
+- The disk, or a layer above it, reported a sync that it didn't do, or skipped a write of unchanged bytes or a new length equal to the old one.
+
+Some mistakes at creation aren't detected either: nodes created with different member lists, two clusters with the same cluster id and members, and creating again without deleting the folder after the create command said that it couldn't make the folder durable. After the last one, a later power failure can lose what the node had promised.
 
 ## Planned usage
 
