@@ -336,7 +336,7 @@ fn a_nightly_sweep_takes_the_right_seeds_of_each_part() {
         ..Default::default()
     };
     let firsts: [u64; 4] = [4_294_967_304, 4_294_967_301, 4_294_967_302, 4_294_967_303];
-    let (step, count) = (4, 3_000);
+    let (step, count) = (4, 1_500);
     for (part, &first) in (0..4u64).zip(firsts.iter()) {
         let seen = std::cell::RefCell::new(Vec::new());
         let report = sweep_with(part, 0, &env, &[], |seed, _| {

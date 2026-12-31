@@ -40,6 +40,6 @@ jobs:
             awk -v s="$start" -v e="$end" -v i="$i" \
               'BEGIN {
                 t = (e - s) / 1e9
-                printf "run %d: %.1f s, %.1f seeds per second\n", i, t, 12000 / t
+                printf "run %d: %.1f s, %.1f seeds per second\n", i, t, 6000 / t
               }'
           done

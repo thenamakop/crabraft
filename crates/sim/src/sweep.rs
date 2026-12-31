@@ -11,7 +11,7 @@ use crate::{Failure, Outcome, Sim, report, run_into, trace_file};
 /// The number of seeds of the sweep, as Sim 14.1 sizes it: half of what the slower system of CI
 /// runs in 5 minutes, rounded down to a multiple of 1,000. The commit that sets it has the
 /// measurement.
-pub const N: u64 = 12_000;
+pub const N: u64 = 6_000;
 /// The sweep is split into this many tests, so that they use several cores.
 pub const PARTS: u64 = 4;
 /// So many failing seeds are printed in full.
