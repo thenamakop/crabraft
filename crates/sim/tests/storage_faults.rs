@@ -159,19 +159,20 @@ fn a_split_ready_is_stored_before_it_is_sent() {
     let leader = sim.leader().unwrap();
     let node = (1..=3).map(NodeId).find(|&node| node != leader).unwrap();
     sim.crash(node, false, 0);
+    // One at a time, so that the leader stores each command by itself.
     for byte in 0..6 {
         sim.propose(leader, vec![byte; 150]).unwrap();
+        sim.run_until(sim.now() + 2 * TICK, |_| false).unwrap();
     }
-    sim.run_until(T + 10 * TICK, |_| false).unwrap();
     let last = sim.status(leader).unwrap().applied;
-    let before = sim.counts()["split Readys"];
+    assert_eq!(sim.counts()["split Readys"], 0);
     sim.start_again(node).unwrap();
     let caught_up = |sim: &Sim| sim.status(node).unwrap().applied >= last;
     assert!(
         sim.run_until(T + 100 * TICK, caught_up).unwrap(),
         "it waits"
     );
-    assert!(sim.counts()["split Readys"] > before);
+    assert!(sim.counts()["split Readys"] > 0);
 }
 
 /// The first store of a run is a candidate's term and vote: a write and a sync. The sync
